@@ -486,6 +486,63 @@ namespace Fortodesk
                 updateUi();
         }
 
+        // CPU 名称清洗：与 gamedesks 控制台 CleanCpuName 同一套规则（那边已实测）。
+        // 去商标符号 (R)/(TM)/®/™、@ 和逗号；按词去掉 CPU/Processor 冗余词、代际前缀
+        // （12th Gen）、核心数整词（16-Core）、"Core i7" 里冗余的 Core、GenuineIntel、
+        // "with ..." 之后的核显营销后缀；频率保留但去尾零（2.30GHz -> 2.3GHz）。
+        // 清洗后为空时回退 Trim 后的原始串，绝不显示空白。
+        private static string CleanCpuName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return (raw ?? string.Empty).Trim();
+            string s = raw
+                .Replace("(R)", string.Empty).Replace("(r)", string.Empty)
+                .Replace("(TM)", string.Empty).Replace("(Tm)", string.Empty).Replace("(tm)", string.Empty)
+                .Replace("®", string.Empty).Replace("™", string.Empty)
+                .Replace("@", " ").Replace(",", " ");
+
+            string[] tok = s.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            var outTok = new System.Collections.Generic.List<string>();
+            for (int i = 0; i < tok.Length; i++)
+            {
+                string t = tok[i];
+                string low = t.ToLowerInvariant();
+                if (low == "cpu" || low == "processor" || low == "processors") continue;
+                if (low == "with") break; // "with Radeon Graphics" 之类后缀整段不要
+                if (low == "gen") continue; // 代际前缀的后半截（前半截在下一条处理）
+                // 代际前缀的前半截：12th / 11th / 13th，且下一词是 Gen
+                if (i + 1 < tok.Length &&
+                    string.Equals(tok[i + 1], "Gen", StringComparison.OrdinalIgnoreCase) &&
+                    (low.EndsWith("th") || low.EndsWith("st") || low.EndsWith("nd") || low.EndsWith("rd")))
+                    continue;
+                // 核心数整词：16-Core / 8-Cores / Quad-Core
+                if (low.EndsWith("-core") || low.EndsWith("-cores")) continue;
+                // "Core i7-..." 的 Core 冗余（下一词是 i3/i5/i7/i9 开头才去）
+                if (low == "core" && i + 1 < tok.Length)
+                {
+                    string nx = tok[i + 1];
+                    if (nx.Length >= 2 && (nx[0] == 'i' || nx[0] == 'I') && nx[1] >= '3' && nx[1] <= '9')
+                        continue;
+                }
+                if (low.StartsWith("genuine")) continue; // GenuineIntel 之类
+                // 频率去尾零：2.30GHz -> 2.3GHz
+                if (t.Length > 3 && t.EndsWith("GHz", StringComparison.OrdinalIgnoreCase))
+                {
+                    string num = t.Substring(0, t.Length - 3);
+                    if (num.IndexOf('.') >= 0)
+                    {
+                        num = num.TrimEnd('0');
+                        if (num.EndsWith(".")) num = num.Substring(0, num.Length - 1);
+                    }
+                    t = num + "GHz";
+                }
+                outTok.Add(t);
+            }
+
+            string r = string.Join(" ", outTok.ToArray());
+            if (r.Length == 0) r = raw.Trim();
+            return r;
+        }
+
         private void HandleRegisterFromRelay(byte[] data, bool autoConnect = true)
         {
             string msg = Encoding.UTF8.GetString(data);
@@ -503,7 +560,7 @@ namespace Fortodesk
             foreach (string field in fields)
             {
                 if (string.IsNullOrWhiteSpace(field)) continue;
-                if (field.StartsWith("CPU:")) host.CpuInfo = field.Substring(4).Trim();
+                if (field.StartsWith("CPU:")) host.CpuInfo = CleanCpuName(field.Substring(4));
                 else if (field.StartsWith("MEM:")) host.MemoryInfo = field.Substring(4).Trim();
                 else if (field.StartsWith("HOST:")) host.HostName = field.Substring(5).Trim();
                 else if (field.StartsWith("WAN:"))
@@ -1456,7 +1513,7 @@ namespace Fortodesk
                 if (string.IsNullOrWhiteSpace(field)) continue;
 
                 if (field.StartsWith("CPU:"))
-                    host.CpuInfo = field.Substring(4).Trim();
+                    host.CpuInfo = CleanCpuName(field.Substring(4));
                 else if (field.StartsWith("MEM:"))
                     host.MemoryInfo = field.Substring(4).Trim();
                 else if (field.StartsWith("HOST:"))
