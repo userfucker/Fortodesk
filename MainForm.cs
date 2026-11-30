@@ -1519,10 +1519,18 @@ namespace Fortodesk
 
                 AppendLog($"[文件接收完成] 保存路径: {savePath}  大小: {FormatSize(received)}");
 
-                // 图片走内置预览（C24），不再拉外部看图器
                 string ext = Path.GetExtension(safeName).ToLower();
                 if (ext == ".jpg" || ext == ".bmp" || ext == ".png")
-                    ShowImagePreview(savePath);
+                {
+                    // ★ 全屏截图按原来的方式用外部看图器打开——能自由
+                    // 放大缩小看细节（文件名 fullscreen_ 前缀是被控端
+                    // CaptureFullScreen 的固定命名）；其余图片走内置
+                    // 预览（C24）
+                    if (safeName.StartsWith("fullscreen_", StringComparison.OrdinalIgnoreCase))
+                        System.Diagnostics.Process.Start(savePath);
+                    else
+                        ShowImagePreview(savePath);
+                }
             }
             else
             {
