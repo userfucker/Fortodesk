@@ -165,6 +165,7 @@ namespace Fortodesk
         private const uint CMD_LIST_ONLINE_RES = 0xF3; // 在线列表响应
         private const uint CMD_HEARTBEAT = 0x30;
         private const uint CMD_HEARTBEAT_9003 = 0x3B; // 被控端9003通道心跳（每1秒一包，兼作存活信号）
+        private const uint CMD_HEARTBEAT_9003_ACK = 0x3C; // 9003心跳回声（B16）：收到心跳即回，被控端据此判会话半开
         private const int HB9003_TIMEOUT_SEC = 3;     // 9003超过3秒无任何包（丢3个心跳）→ 连接已死，看门狗掐线重配
         private const int OPTIMISTIC_ONLINE_SEC = 3;  // 新发现机器乐观"在线"的确认窗口：窗口内无9003首包确认则回落"离线"
         private const uint CMD_PAIR_OK = 0xF5;  // 服务端配对成功确认
@@ -1620,7 +1621,18 @@ namespace Fortodesk
                 case CMD_FILE_CHUNK:
                 case CMD_FILE_END:
                 case CMD_HEARTBEAT:  // ★ 忽略心跳包
-                case CMD_HEARTBEAT_9003: // 被控端9003心跳：存活时间已在RecvLoop刷新，这里静默
+                    break;
+                case CMD_HEARTBEAT_9003: // 被控端9003心跳：存活时间已在RecvLoop刷新
+                    // ★ B16回声：立即回一个空ACK包。必须在接收路径里发、
+                    // 不经UI线程（UI假死时回声停发正是要检出的信号）；
+                    // SendPacket自带按流锁，与命令发送不会字节交织。
+                    // 发送失败不用管——被控端收不到回声自会拆会话重配
+                    try
+                    {
+                        if (client != null && client.Connected)
+                            SendPacket(client.GetStream(), CMD_HEARTBEAT_9003_ACK, new byte[0]);
+                    }
+                    catch { }
                     break;
                 case CMD_REG_WRITE_AUTO_RES:
                     AppendLog($"{tag}[注册表] {Encoding.UTF8.GetString(data)}");
