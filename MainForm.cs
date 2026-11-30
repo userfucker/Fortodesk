@@ -13,7 +13,6 @@ namespace Fortodesk
     public partial class MainForm : Form
     {
         public static MainForm mainform = null;
-        private TcpClient _controlledClient;
 
         private const int PORT = 9000;
         private const int FILE_PORT = 9001; // 文件传输专用端口
@@ -240,7 +239,14 @@ namespace Fortodesk
             /// </summary>
             public TcpClient Client { get; set; }
 
+            // ★ IsConnecting 只表示"正在建立连接"：配对成功即清零，
+            // 连接存活与否一律看 Client.Connected，不再借它判断在线
             public bool IsConnecting { get; set; } = false;
+
+            // ★ 连接代次：每次发起/作废连接时递增。连接线程捕获自己那一代，
+            // 代次过期后不得再触碰本机状态（Client/IsConnecting/在线状态），
+            // 防止旧连接线程把新连接顶掉或清掉新连接的标志
+            public int ConnGeneration { get; set; } = 0;
 
             // ★ 新增：重连中间态标志
             // true = 9003连接断开但服务器未推送离线，正在自动重试中
@@ -645,7 +651,11 @@ namespace Fortodesk
                     }
                     try { oldCts?.Cancel(); } catch { }
 
-                    existing.OnlineStatus = "在线";
+                    // ★ 在线状态只认9003实际连接：9000名单只更新信息字段，
+                    // 不再无条件写"在线"——否则9003刚断开标的"重连中"会被
+                    // 下一次名单同步刷回假在线（列表在线、发指令却说离线）
+                    if (existing.Client != null && existing.Client.Connected)
+                        existing.OnlineStatus = "在线";
                     existing.WanIp = host.WanIp;
                     existing.LanIp = host.LanIp;
                     existing.CpuInfo = host.CpuInfo;
@@ -667,6 +677,9 @@ namespace Fortodesk
                 }
                 else
                 {
+                    // ★ 新机器先标"重连中"：9000名单只证明被控端活着，
+                    // 9003配对成功后ConnectToAgent才标"在线"，避免假在线
+                    host.OnlineStatus = "重连中";
                     host.Id = ++_hostIdCounter;
                     _hostList.Add(host);
                     objectListView.SetObjects(_hostList);
@@ -723,6 +736,7 @@ namespace Fortodesk
                     if (!nowOnline && h.OnlineStatus != "离线" && h.OnlineStatus != "重连中")
                     {
                         h.OnlineStatus = "离线";
+                        try { h.Client?.Close(); } catch { }
                         h.Client = null;
                         changed = true;
                     }
@@ -855,8 +869,6 @@ namespace Fortodesk
 
             if (objectListView.InvokeRequired) objectListView.Invoke(updateUi);
             else updateUi();
-
-            _controlledClient = null;
 
             // ★ 启动自动重连循环（在后台线程里运行，不阻塞当前线程）
             if (reconnectTarget != null)
@@ -1416,7 +1428,7 @@ namespace Fortodesk
             switch (cmd)
             {
                 case CMD_REGISTER:
-                    HandleRegister(data);
+                    HandleRegister(data, client);
                     break;
                 case CMD_EXEC_RES:
                     HandleExecResult(data, tag);
@@ -1493,7 +1505,7 @@ namespace Fortodesk
         // =========================
         // 处理注册
         // =========================
-        private void HandleRegister(byte[] data)
+        private void HandleRegister(byte[] data, TcpClient client)
         {
             string msg = Encoding.UTF8.GetString(data);
 
@@ -1503,7 +1515,7 @@ namespace Fortodesk
 
             var host = new HostInfo();
             host.OnlineStatus = "在线";
-            host.Client = _controlledClient; // 记录当前连接
+            host.Client = client; // ★ 绑定发出这条注册包的连接本身，不再经全局变量转手（防多机交错时绑错连接）
 
             var diskParts = new System.Text.StringBuilder();
             string nicType = "", nicName = "", lanIp = "", mac = "";
@@ -2003,34 +2015,6 @@ namespace Fortodesk
         }
 
         // =========================
-        // 按钮6 获取进程
-        // =========================
-        private void button6_Click(object sender, EventArgs e)
-        {
-            if (!CheckConnected()) return;
-
-            SendPacket(_controlledClient.GetStream(),
-                CMD_GETPROCS,
-                new byte[0]);
-
-            AppendLog("已发送获取进程列表指令");
-        }
-
-        // =========================
-        // 检查连接
-        // =========================
-        private bool CheckConnected()
-        {
-            if (_controlledClient == null || !_controlledClient.Connected)
-            {
-                AppendLog("没有被控端连接");
-                return false;
-            }
-
-            return true;
-        }
-
-        // =========================
         // 发送数据包
         // =========================
         private void SendPacket(NetworkStream stream, uint cmd, byte[] data)
@@ -2178,17 +2162,6 @@ namespace Fortodesk
             base.OnFormClosing(e);
         }
 
-        private void button7_Click(object sender, EventArgs e)
-        {
-            if (!CheckConnected()) return;
-            string path = Microsoft.VisualBasic.Interaction.InputBox(
-                "请输入要查看的目录路径：", "浏览目录", @"C:\");
-            if (string.IsNullOrEmpty(path)) return;
-            SendPacket(_controlledClient.GetStream(),
-                CMD_LIST_DIR, Encoding.UTF8.GetBytes(path));
-            AppendLog($"已发送浏览目录指令：{path}");
-        }
-
         private void SendPacketDirect(NetworkStream stream, uint cmd, byte[] data)
         {
             // ★ 一次性组包发送，避免多次Write之间连接状态变化
@@ -2205,99 +2178,6 @@ namespace Fortodesk
 
             stream.Write(packet, 0, packet.Length);
         }
-        private void SendFileToBgent(string localPath)
-        {
-            try
-            {
-                Thread.Sleep(2000); // 等被控端启动监听
-
-                string fileName = Path.GetFileName(localPath);
-                long totalSize = new FileInfo(localPath).Length;
-                byte[] nameBytes = Encoding.UTF8.GetBytes(fileName);
-
-                TcpClient client = new TcpClient();
-                client.SendBufferSize = 1024 * 1024;
-                client.ReceiveBufferSize = 1024 * 1024;
-                client.Connect(RELAY_IP, FILE_SEND_PORT);
-                NetworkStream stream = client.GetStream();
-
-                // ★ 断点续传握手：先发文件名查询包
-                SendPacketDirect(stream, CMD_FILE_HELLO, Encoding.UTF8.GetBytes("CTRL:" + GetCurrentAgentUniqueId()));
-
-                // 等被控端回复已有大小（8字节）
-                byte[] offBuf = new byte[8];
-                int got = 0;
-                while (got < 8)
-                {
-                    int n = stream.Read(offBuf, got, 8 - got);
-                    if (n <= 0) break;
-                    got += n;
-                }
-                byte[] tmp = (byte[])offBuf.Clone();
-                if (BitConverter.IsLittleEndian) Array.Reverse(tmp);
-                long resumeOffset = BitConverter.ToInt64(tmp, 0);
-
-                if (resumeOffset > 0)
-                    AppendLog($"[文件发送] 断点续传，已有: {FormatSize(resumeOffset)}，从此处继续");
-                else
-                    AppendLog($"[文件发送] 开始发送: {fileName}  总大小: {FormatSize(totalSize)}");
-
-                // 发送 CMD_FILE_BEGIN（含续传偏移）
-                byte[] beginPkt = new byte[16 + nameBytes.Length];
-                byte[] netTotal = BitConverter.GetBytes(totalSize);
-                byte[] netOffset = BitConverter.GetBytes(resumeOffset);
-                if (BitConverter.IsLittleEndian) { Array.Reverse(netTotal); Array.Reverse(netOffset); }
-                Buffer.BlockCopy(netTotal, 0, beginPkt, 0, 8);
-                Buffer.BlockCopy(netOffset, 0, beginPkt, 8, 8);
-                Buffer.BlockCopy(nameBytes, 0, beginPkt, 16, nameBytes.Length);
-                SendPacketDirect(stream, CMD_FILE_BEGIN, beginPkt);
-
-                const int CHUNK = 512 * 1024;
-                byte[] buf = new byte[CHUNK];
-                long sent = resumeOffset;
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                long lastBytes = resumeOffset;
-                long lastMs = 0;
-
-                using (FileStream fs = new FileStream(localPath, FileMode.Open, FileAccess.Read))
-                {
-                    if (resumeOffset > 0) fs.Seek(resumeOffset, SeekOrigin.Begin);
-
-                    while (sent < totalSize)
-                    {
-                        int toRead = (int)Math.Min(CHUNK, totalSize - sent);
-                        int didRead = fs.Read(buf, 0, toRead);
-                        if (didRead == 0) break;
-
-                        byte[] chunk = new byte[didRead];
-                        Buffer.BlockCopy(buf, 0, chunk, 0, didRead);
-                        SendPacketDirect(stream, CMD_FILE_CHUNK, chunk);
-                        sent += didRead;
-
-                        long nowMs = sw.ElapsedMilliseconds;
-                        if (nowMs - lastMs >= 1000)
-                        {
-                            long speed = (sent - lastBytes) * 1000 / Math.Max(1, nowMs - lastMs);
-                            long remaining = totalSize - sent;
-                            string speedStr = FormatSize(speed) + "/s";
-                            string remainStr = FormatRemaining(remaining, speed);
-                            AppendLog($"[文件发送] {fileName}  {FormatSize(sent)} / {FormatSize(totalSize)}  速度: {speedStr}  剩余: {remainStr}");
-                            lastMs = nowMs;
-                            lastBytes = sent;
-                        }
-                    }
-                }
-
-                SendPacketDirect(stream, CMD_FILE_END, new byte[0]);
-                AppendLog($"[文件发送完成] {fileName}  共 {FormatSize(sent)}");
-                client.Close();
-            }
-            catch (Exception ex)
-            {
-                AppendLog("[文件发送] 失败: " + ex.Message);
-            }
-        }
-
         // 支持指定目标主机的版本（菜单批量发送用）
         public void SendFileToBgentToHost(string localPath, HostInfo host, string remoteSavePath = "")
         {
@@ -2389,13 +2269,6 @@ namespace Fortodesk
             });
             t.IsBackground = true;
             t.Start();
-        }
-
-        private string GetCurrentAgentUniqueId()
-        {
-            if (_controlledClient == null) return "";
-            HostInfo h = _hostList.Find(x => x.Client == _controlledClient);
-            return h?.UniqueId ?? "";
         }
 
         // 接收文件到指定目录（TaskID版，供ReceiveFileForm使用）
@@ -3620,10 +3493,12 @@ namespace Fortodesk
                 host.Client = null;
             }
 
+            int myGen;
             lock (host)
             {
                 if (host.IsConnecting) return;
                 host.IsConnecting = true;
+                myGen = ++host.ConnGeneration;
             }
 
             Thread t = new Thread(() =>
@@ -3664,8 +3539,20 @@ namespace Fortodesk
                             }
 
                             client.ReceiveTimeout = 0;
-                            _controlledClient = client;
-                            host.Client = client;
+
+                            // ★ 赋值前先比代次：本次尝试若已被更新的连接作废
+                            // （如用户双击重连），关掉自己这条，不许顶掉新连接；
+                            // 配对成功即清 IsConnecting，它只表示"正在建立"
+                            lock (host)
+                            {
+                                if (myGen != host.ConnGeneration)
+                                {
+                                    try { client.Close(); } catch { }
+                                    return;
+                                }
+                                host.Client = client;
+                                host.IsConnecting = false;
+                            }
 
                             // ★ 修复：连接成功后同步更新UI状态为在线
                             Action markOnline = () =>
@@ -3697,7 +3584,12 @@ namespace Fortodesk
                 }
                 finally
                 {
-                    host.IsConnecting = false;
+                    // ★ 只有代次还是本次时才清标志，旧线程不得清掉新连接尝试的标志
+                    lock (host)
+                    {
+                        if (host.ConnGeneration == myGen)
+                            host.IsConnecting = false;
+                    }
                 }
             });
             t.IsBackground = true;
@@ -3713,25 +3605,19 @@ namespace Fortodesk
             {
                 return;
             }
-            // ★ 改动：双击时先取消正在进行的自动重连循环，再发起新连接
-            // 原代码直接重置IsConnecting=false会导致并发ConnectToAgent互相踢出
+            // ★ 双击重连：先取消正在进行的自动重连循环，再作废旧连接发起新的
+            // 作废靠代次递增——旧连接线程退出/收尾时发现代次过期就不再触碰
+            // 本机状态，不再需要原先 Sleep(150)+强清 IsConnecting 的撬锁做法
             CancellationTokenSource oldCts = null;
             lock (host)
             {
                 oldCts = host.ReconnectCts;
                 host.ReconnectCts = null;
                 host.IsReconnecting = false;
+                host.ConnGeneration++;
+                host.IsConnecting = false;
             }
             try { oldCts?.Cancel(); } catch { }
-
-            // 等IsConnecting清零（AutoReconnectLoop取消后IsConnecting会在ConnectToAgent的finally里清零）
-            // 给一个短暂等待让旧线程退出
-            if (host.IsConnecting)
-            {
-                AppendLog($"[{host.HostName}] 正在取消旧连接，请稍候...");
-                Thread.Sleep(150);
-                host.IsConnecting = false;  // 强制清零，让新连接可以进入
-            }
 
             try { host.Client?.Close(); } catch { }
             host.Client = null;
