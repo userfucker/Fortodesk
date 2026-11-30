@@ -148,8 +148,8 @@ namespace Fortodesk
         private const uint CMD_LIST_ONLINE = 0xF2;  // 查询在线被控端列表
         private const uint CMD_LIST_ONLINE_RES = 0xF3; // 在线列表响应
         private const uint CMD_HEARTBEAT = 0x30;
-        private const uint CMD_HEARTBEAT_9003 = 0x3B; // 被控端9003通道心跳（每10秒一包，兼作存活信号）
-        private const int HB9003_TIMEOUT_SEC = 30;    // 9003超过30秒无任何包 → 连接已死，看门狗掐线重配
+        private const uint CMD_HEARTBEAT_9003 = 0x3B; // 被控端9003通道心跳（每1秒一包，兼作存活信号）
+        private const int HB9003_TIMEOUT_SEC = 3;     // 9003超过3秒无任何包（丢3个心跳）→ 连接已死，看门狗掐线重配
         private const uint CMD_PAIR_OK = 0xF5;  // 服务端配对成功确认
         private const uint CMD_PAIR_FAIL = 0xF6;  // 服务端配对失败
         private const uint CMD_GET_INSTALLED = 0x2E;
@@ -327,8 +327,8 @@ namespace Fortodesk
 
         private System.Threading.Timer _hbWatchdogTimer;
 
-        // ★ 9003存活看门狗：每2秒检查一遍"在线"机器，超过HB9003_TIMEOUT_SEC
-        // 没收到任何包（心跳每10秒一包，丢3个即判死）就关掉那条连接——
+        // ★ 9003存活看门狗：每1秒检查一遍"在线"机器，超过HB9003_TIMEOUT_SEC
+        // 没收到任何包（心跳每1秒一包，丢3个即判死）就关掉那条连接——
         // RecvLoop随即退出并走重连流程。治被控端断网时中转把连接半死地
         // 挂着、控制端堵在接收上毫无感知的窗口。看门狗只掐线，不判离线：
         // 离线与否由服务器名单决定，重连永远不停（永不判死）
@@ -356,7 +356,7 @@ namespace Fortodesk
         private void StartRelayQueryLoop()
         {
             _hbWatchdogTimer = new System.Threading.Timer(
-                _ => Watchdog9003Tick(), null, 2000, 2000);
+                _ => Watchdog9003Tick(), null, 1000, 1000);
 
             Thread t = new Thread(() =>
             {
@@ -897,7 +897,7 @@ namespace Fortodesk
             {
                 uint cmd; byte[] data;
                 if (!RecvPacket(stream, out cmd, out data)) break;
-                // ★ 任何包都刷新存活时间（9003心跳每10秒一包，看门狗靠它判死活）
+                // ★ 任何包都刷新存活时间（9003心跳每1秒一包，看门狗靠它判死活）
                 HostInfo hh = _hostList.Find(h => h.Client == client);
                 if (hh != null) hh.LastRecvUtc = DateTime.UtcNow;
                 DispatchCommand(cmd, data, client);
