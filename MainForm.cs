@@ -148,6 +148,8 @@ namespace Fortodesk
         private const uint CMD_LIST_ONLINE = 0xF2;  // 查询在线被控端列表
         private const uint CMD_LIST_ONLINE_RES = 0xF3; // 在线列表响应
         private const uint CMD_HEARTBEAT = 0x30;
+        private const uint CMD_HEARTBEAT_9003 = 0x3B; // 被控端9003通道心跳（每10秒一包，兼作存活信号）
+        private const int HB9003_TIMEOUT_SEC = 30;    // 9003超过30秒无任何包 → 连接已死，看门狗掐线重配
         private const uint CMD_PAIR_OK = 0xF5;  // 服务端配对成功确认
         private const uint CMD_PAIR_FAIL = 0xF6;  // 服务端配对失败
         private const uint CMD_GET_INSTALLED = 0x2E;
@@ -248,6 +250,9 @@ namespace Fortodesk
             // 防止旧连接线程把新连接顶掉或清掉新连接的标志
             public int ConnGeneration { get; set; } = 0;
 
+            // ★ 9003最后收包时间（UTC）：任何包都刷新，看门狗据此判连接死活
+            public DateTime LastRecvUtc { get; set; } = DateTime.UtcNow;
+
             // ★ 新增：重连中间态标志
             // true = 9003连接断开但服务器未推送离线，正在自动重试中
             // 此状态下UI显示"重连中"，不显示"离线"，SendCmdToHost排队等待
@@ -320,10 +325,39 @@ namespace Fortodesk
             StartRelayQueryLoop();  // 定时从中转拉取在线列表
         }
 
+        private System.Threading.Timer _hbWatchdogTimer;
+
+        // ★ 9003存活看门狗：每2秒检查一遍"在线"机器，超过HB9003_TIMEOUT_SEC
+        // 没收到任何包（心跳每10秒一包，丢3个即判死）就关掉那条连接——
+        // RecvLoop随即退出并走重连流程。治被控端断网时中转把连接半死地
+        // 挂着、控制端堵在接收上毫无感知的窗口。看门狗只掐线，不判离线：
+        // 离线与否由服务器名单决定，重连永远不停（永不判死）
+        private void Watchdog9003Tick()
+        {
+            try
+            {
+                HostInfo[] snapshot = _hostList.ToArray();
+                DateTime now = DateTime.UtcNow;
+                foreach (HostInfo h in snapshot)
+                {
+                    if (h.OnlineStatus != "在线") continue;
+                    TcpClient c = h.Client;
+                    if (c == null) continue;
+                    if ((now - h.LastRecvUtc).TotalSeconds <= HB9003_TIMEOUT_SEC) continue;
+                    AppendLog($"[{h.HostName}] 9003超过{HB9003_TIMEOUT_SEC}秒无数据，判定连接已死，断开重连");
+                    try { c.Close(); } catch { }
+                }
+            }
+            catch { }
+        }
+
         // 定时查询中转服务器的在线被控端列表
         // 改后
         private void StartRelayQueryLoop()
         {
+            _hbWatchdogTimer = new System.Threading.Timer(
+                _ => Watchdog9003Tick(), null, 2000, 2000);
+
             Thread t = new Thread(() =>
             {
                 while (true)
@@ -729,17 +763,45 @@ namespace Fortodesk
                     }
                 }
 
-                // 标记不在本次在线列表里的为离线
+                // ★ 标记不在本次在线列表里的为离线——"重连中"也不例外：
+                // 服务器把它踢出名单意味着它至少沉默了30秒，这个判定是权威的。
+                // 同时停掉它的自动重连循环；它若重新出现在名单里，
+                // 下面的永续重连会立刻再把它拉起来，所以这不是判死
                 foreach (var h in _hostList)
                 {
                     bool nowOnline = onlineIds.Contains(h.UniqueId);
-                    if (!nowOnline && h.OnlineStatus != "离线" && h.OnlineStatus != "重连中")
+                    if (!nowOnline && h.OnlineStatus != "离线")
                     {
                         h.OnlineStatus = "离线";
+                        CancellationTokenSource cts = null;
+                        lock (h)
+                        {
+                            cts = h.ReconnectCts;
+                            h.ReconnectCts = null;
+                            h.IsReconnecting = false;
+                        }
+                        try { cts?.Cancel(); } catch { }
                         try { h.Client?.Close(); } catch { }
                         h.Client = null;
                         changed = true;
                     }
+                }
+
+                // ★ 永续重连（不判死）：在名单里、9003没连上、也没有连接或
+                // 重连正在进行的，每轮轮询（2秒）都再拉起一次配对——
+                // 网络恢复后秒级自愈，不再依赖双击。标签按9003实况：
+                // 没配上就是"重连中"，配上了ConnectToAgent才标"在线"
+                foreach (var h in _hostList)
+                {
+                    if (!onlineIds.Contains(h.UniqueId)) continue;
+                    if (h.IsConnecting || h.IsReconnecting) continue;
+                    if (h.Client != null && h.Client.Connected) continue;
+                    if (h.OnlineStatus != "重连中")
+                    {
+                        h.OnlineStatus = "重连中";
+                        changed = true;
+                    }
+                    ConnectToAgent(h);
                 }
 
                 if (changed) objectListView.SetObjects(_hostList);
@@ -835,6 +897,9 @@ namespace Fortodesk
             {
                 uint cmd; byte[] data;
                 if (!RecvPacket(stream, out cmd, out data)) break;
+                // ★ 任何包都刷新存活时间（9003心跳每10秒一包，看门狗靠它判死活）
+                HostInfo hh = _hostList.Find(h => h.Client == client);
+                if (hh != null) hh.LastRecvUtc = DateTime.UtcNow;
                 DispatchCommand(cmd, data, client);
             }
 
@@ -1493,6 +1558,7 @@ namespace Fortodesk
                 case CMD_FILE_CHUNK:
                 case CMD_FILE_END:
                 case CMD_HEARTBEAT:  // ★ 忽略心跳包
+                case CMD_HEARTBEAT_9003: // 被控端9003心跳：存活时间已在RecvLoop刷新，这里静默
                     break;
                 case CMD_REG_WRITE_AUTO_RES:
                     AppendLog($"{tag}[注册表] {Encoding.UTF8.GetString(data)}");
@@ -3552,6 +3618,7 @@ namespace Fortodesk
                                 }
                                 host.Client = client;
                                 host.IsConnecting = false;
+                                host.LastRecvUtc = DateTime.UtcNow;
                             }
 
                             // ★ 修复：连接成功后同步更新UI状态为在线
