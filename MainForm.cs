@@ -253,14 +253,6 @@ namespace Fortodesk
             // ★ 9003最后收包时间（UTC）：任何包都刷新，看门狗据此判连接死活
             public DateTime LastRecvUtc { get; set; } = DateTime.UtcNow;
 
-            // ★ 新增：重连中间态标志
-            // true = 9003连接断开但服务器未推送离线，正在自动重试中
-            // 此状态下UI显示"重连中"，不显示"离线"，SendCmdToHost排队等待
-            public bool IsReconnecting { get; set; } = false;
-
-            // ★ 新增：取消重连的令牌，用于手动双击时取消旧的自动重连循环
-            public System.Threading.CancellationTokenSource ReconnectCts { get; set; } = null;
-
             public string Products { get; set; }
 
         }
@@ -480,22 +472,8 @@ namespace Fortodesk
         {
             if (string.IsNullOrEmpty(uniqueKey)) return;
 
-            // ★ 先在后台线程取消该主机的自动重连循环
-            // 理由：服务器推送OFFLINE说明被控端9000心跳已断（真正离线），
-            // 不应该继续重连，取消AutoReconnectLoop
-            HostInfo target = _hostList.Find(h => h.UniqueId == uniqueKey);
-            if (target != null)
-            {
-                CancellationTokenSource cts = null;
-                lock (target)
-                {
-                    cts = target.ReconnectCts;
-                    target.ReconnectCts = null;
-                    target.IsReconnecting = false;
-                }
-                try { cts?.Cancel(); } catch { }
-            }
-
+            // 服务器推送OFFLINE = 被控端9000心跳已断（真正离线），直接标离线；
+            // 它重新上线时名单轮询会再拉起配对，没有需要取消的重连循环
             Action updateUi = () =>
             {
                 HostInfo t = _hostList.Find(h => h.UniqueId == uniqueKey);
@@ -674,17 +652,6 @@ namespace Fortodesk
                 HostInfo existing = _hostList.Find(h => h.UniqueId == host.UniqueId);
                 if (existing != null)
                 {
-                    // ★ 收到上线推送，如果有自动重连循环在跑，先取消它
-                    // 让推送路径直接负责重连，避免两条路径并发
-                    CancellationTokenSource oldCts = null;
-                    lock (existing)
-                    {
-                        oldCts = existing.ReconnectCts;
-                        existing.ReconnectCts = null;
-                        existing.IsReconnecting = false;
-                    }
-                    try { oldCts?.Cancel(); } catch { }
-
                     // ★ 在线状态只认9003实际连接：9000名单只更新信息字段，
                     // 不再无条件写"在线"——否则9003刚断开标的"重连中"会被
                     // 下一次名单同步刷回假在线（列表在线、发指令却说离线）
@@ -765,22 +732,14 @@ namespace Fortodesk
 
                 // ★ 标记不在本次在线列表里的为离线——"重连中"也不例外：
                 // 服务器把它踢出名单意味着它至少沉默了30秒，这个判定是权威的。
-                // 同时停掉它的自动重连循环；它若重新出现在名单里，
-                // 下面的永续重连会立刻再把它拉起来，所以这不是判死
+                // 它若重新出现在名单里，下面的永续重连会立刻再把它拉起来，
+                // 所以标离线不是判死，只是如实显示当前状态
                 foreach (var h in _hostList)
                 {
                     bool nowOnline = onlineIds.Contains(h.UniqueId);
                     if (!nowOnline && h.OnlineStatus != "离线")
                     {
                         h.OnlineStatus = "离线";
-                        CancellationTokenSource cts = null;
-                        lock (h)
-                        {
-                            cts = h.ReconnectCts;
-                            h.ReconnectCts = null;
-                            h.IsReconnecting = false;
-                        }
-                        try { cts?.Cancel(); } catch { }
                         try { h.Client?.Close(); } catch { }
                         h.Client = null;
                         changed = true;
@@ -794,7 +753,7 @@ namespace Fortodesk
                 foreach (var h in _hostList)
                 {
                     if (!onlineIds.Contains(h.UniqueId)) continue;
-                    if (h.IsConnecting || h.IsReconnecting) continue;
+                    if (h.IsConnecting) continue;
                     if (h.Client != null && h.Client.Connected) continue;
                     if (h.OnlineStatus != "重连中")
                     {
@@ -903,22 +862,20 @@ namespace Fortodesk
                 DispatchCommand(cmd, data, client);
             }
 
-            // ★ 改动：RecvLoop退出时不立刻标"离线"，进入"重连中"状态
-            // 理由：RecvLoop退出可能是网络抖动（9003 pipe断了）而不是被控端真正离线
-            // 被控端真正离线会通过 HandleAgentOfflinePush（服务器推送）来处理
-            // 这里只触发自动重连，由 AutoReconnectLoop 决定最终是否标离线
-            HostInfo reconnectTarget = null;
+            // ★ RecvLoop退出时不标"离线"，只标"重连中"：
+            // 退出可能是网络抖动而不是被控端真离线。重连不归这里管——
+            // 名单轮询（2秒一轮）发现它还在服务器名单里就会重新拉起配对；
+            // 它若被服务器踢出名单，轮询那边会标"离线"。状态只随实况翻转
             Action updateUi = () =>
             {
                 HostInfo target = _hostList.Find(h => h.Client == client);
                 if (target != null)
                 {
                     target.Client = null;
-                    // ★ 不设置 OnlineStatus = "离线"，改为"重连中"
                     target.OnlineStatus = "重连中";
                     target.IsConnecting = false;
                     objectListView.RefreshObject(target);
-                    AppendLog($"[{target.HostName}] 连接断开，正在自动重连...");
+                    AppendLog($"[{target.HostName}] 连接断开，等待轮询重连...");
 
                     if (_browsingHost != null && _browsingHost.UniqueId == target.UniqueId)
                     {
@@ -927,113 +884,11 @@ namespace Fortodesk
                         _pendingPath = null;
                         treeListView1.ClearObjects();
                     }
-
-                    reconnectTarget = target;
                 }
             };
 
             if (objectListView.InvokeRequired) objectListView.Invoke(updateUi);
             else updateUi();
-
-            // ★ 启动自动重连循环（在后台线程里运行，不阻塞当前线程）
-            if (reconnectTarget != null)
-            {
-                HostInfo capturedHost = reconnectTarget;
-                Thread t = new Thread(() => AutoReconnectLoop(capturedHost));
-                t.IsBackground = true;
-                t.Start();
-            }
-        }
-
-        // ★ 新增：自动重连循环
-        // 每2秒尝试一次ConnectToAgent，最多尝试30次（约1分钟）
-        // 如果服务器推送了CMD_AGENT_OFFLINE，HandleAgentOfflinePush会取消此循环
-        // 如果重连成功，ConnectToAgent内部会将IsReconnecting复位
-        private void AutoReconnectLoop(HostInfo host)
-        {
-            CancellationTokenSource cts = new CancellationTokenSource();
-            CancellationTokenSource oldCts = null;
-            lock (host)
-            {
-                oldCts = host.ReconnectCts;
-                host.ReconnectCts = cts;
-                host.IsReconnecting = true;
-            }
-            try { oldCts?.Cancel(); } catch { }
-
-            CancellationToken token = cts.Token;
-            int maxRetry = 30;
-
-            for (int i = 0; i < maxRetry; i++)
-            {
-                if (token.IsCancellationRequested) break;
-                if (host.Client != null && host.Client.Connected) break;
-                if (host.OnlineStatus == "离线") break;
-
-                // ★ 新增：如果9000也连不上（relay停了），停止重试
-                // 等QueryOnlineListLoop重连9000成功后，会通过CMD_AGENT_ONLINE推送触发重连
-                lock (_relayQueryLock)
-                {
-                    if (_relayQueryClient == null)
-                    {
-                        // 9000长连接也断了，relay可能停了，停止重试避免刷屏
-                        // 等9000重连成功后会收到推送，届时HandleRegisterFromRelay会重新触发ConnectToAgent
-                        break;
-                    }
-                }
-
-                if (token.WaitHandle.WaitOne(2000)) break;
-                if (token.IsCancellationRequested) break;
-                if (host.Client != null && host.Client.Connected) break;
-                if (host.OnlineStatus == "离线") break;
-
-                // ★ 再次检查9000，等待期间可能已断开
-                lock (_relayQueryLock)
-                {
-                    if (_relayQueryClient == null) break;
-                }
-
-                AppendLog($"[{host.HostName}] 自动重连第{i + 1}次...");
-                ConnectToAgent(host);
-
-                for (int w = 0; w < 60; w++)
-                {
-                    if (token.WaitHandle.WaitOne(100)) goto loopEnd;
-                    if (host.Client != null && host.Client.Connected) goto loopEnd;
-                    if (host.OnlineStatus == "离线") goto loopEnd;
-                    if (!host.IsConnecting) break;
-                }
-            }
-        loopEnd:
-
-            lock (host)
-            {
-                host.IsReconnecting = false;
-                if (host.ReconnectCts == cts)
-                    host.ReconnectCts = null;
-            }
-
-            Action finalUi = () =>
-            {
-                if (host.OnlineStatus == "重连中")
-                {
-                    // ★ 修改：relay停了时不标"离线"，标"重连中"等relay重启
-                    // 只有真正超过maxRetry次都失败才标离线
-                    bool relayDown;
-                    lock (_relayQueryLock) { relayDown = _relayQueryClient == null; }
-
-                    if (!relayDown)
-                    {
-                        // relay在线但就是连不上，才标离线
-                        host.OnlineStatus = "离线";
-                        objectListView.RefreshObject(host);
-                        AppendLog($"[{host.HostName}] 自动重连失败，已标记离线");
-                    }
-                    // relay停了就保持"重连中"，等relay重启后推送来了再恢复
-                }
-            };
-            if (objectListView.InvokeRequired) objectListView.Invoke(finalUi);
-            else finalUi();
         }
 
         private void HandleToDeskInfoResult(byte[] data, string tag = "", TcpClient client = null)
@@ -1353,7 +1208,7 @@ namespace Fortodesk
             if (host == null || host.Client == null || !host.Client.Connected)
             {
                 // ★ 区分"重连中"和"真正离线"，给出不同提示
-                if (host != null && host.IsReconnecting)
+                if (host != null && host.OnlineStatus == "重连中")
                     AppendLog($"[{host.HostName}] 正在重连中，指令暂时无法发送，请稍后重试");
                 else
                     AppendLog($"[{host?.HostName ?? "未知"}] 当前离线，无法发送指令");
@@ -3569,85 +3424,69 @@ namespace Fortodesk
 
             Thread t = new Thread(() =>
             {
+                // ★ 单次尝试：不在这里重试。失败就收工清标志，名单轮询
+                // （2秒一轮）会一直重新拉起——重试只留轮询这一层，
+                // 状态只随实况翻转，日志也不再被重试刷屏
                 try
                 {
-                    for (int retry = 0; retry < 3; retry++)
+                    TcpClient client = new TcpClient();
+
+                    client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+                    byte[] keepAliveValues = new byte[12];
+                    BitConverter.GetBytes(1u).CopyTo(keepAliveValues, 0);
+                    BitConverter.GetBytes(5000u).CopyTo(keepAliveValues, 4);
+                    BitConverter.GetBytes(2000u).CopyTo(keepAliveValues, 8);
+                    client.Client.IOControl(IOControlCode.KeepAliveValues, keepAliveValues, null);
+
+                    client.Connect(RELAY_IP, CMD_PORT);
+                    NetworkStream stream = client.GetStream();
+
+                    byte[] idBytes = Encoding.UTF8.GetBytes(host.UniqueId);
+                    SendPacketDirect(stream, CMD_CTRL_HELLO, idBytes);
+
+                    client.ReceiveTimeout = 5000;
+                    uint pairCmd; byte[] pairData;
+                    if (!RecvPacket(stream, out pairCmd, out pairData) || pairCmd != CMD_PAIR_OK)
                     {
-                        try
+                        try { client.Close(); } catch { }
+                        throw new Exception("服务器未确认配对");
+                    }
+
+                    client.ReceiveTimeout = 0;
+
+                    // ★ 赋值前先比代次：本次尝试若已被更新的连接作废
+                    // （如用户双击重连），关掉自己这条，不许顶掉新连接；
+                    // 配对成功即清 IsConnecting，它只表示"正在建立"
+                    lock (host)
+                    {
+                        if (myGen != host.ConnGeneration)
                         {
-                            TcpClient client = new TcpClient();
-
-                            client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-                            byte[] keepAliveValues = new byte[12];
-                            BitConverter.GetBytes(1u).CopyTo(keepAliveValues, 0);
-                            BitConverter.GetBytes(5000u).CopyTo(keepAliveValues, 4);
-                            BitConverter.GetBytes(2000u).CopyTo(keepAliveValues, 8);
-                            client.Client.IOControl(IOControlCode.KeepAliveValues, keepAliveValues, null);
-
-                            client.Connect(RELAY_IP, CMD_PORT);
-                            NetworkStream stream = client.GetStream();
-
-                            byte[] idBytes = Encoding.UTF8.GetBytes(host.UniqueId);
-                            SendPacketDirect(stream, CMD_CTRL_HELLO, idBytes);
-
-                            client.ReceiveTimeout = 5000;
-                            uint pairCmd; byte[] pairData;
-                            if (!RecvPacket(stream, out pairCmd, out pairData) || pairCmd != CMD_PAIR_OK)
-                            {
-                                client.Close();
-                                if (retry < 2)
-                                {
-                                    AppendLog($"[{host.HostName}] 配对失败，500ms后重试({retry + 1}/3)");
-                                    Thread.Sleep(500);
-                                    continue;
-                                }
-                                throw new Exception("配对失败，已重试3次");
-                            }
-
-                            client.ReceiveTimeout = 0;
-
-                            // ★ 赋值前先比代次：本次尝试若已被更新的连接作废
-                            // （如用户双击重连），关掉自己这条，不许顶掉新连接；
-                            // 配对成功即清 IsConnecting，它只表示"正在建立"
-                            lock (host)
-                            {
-                                if (myGen != host.ConnGeneration)
-                                {
-                                    try { client.Close(); } catch { }
-                                    return;
-                                }
-                                host.Client = client;
-                                host.IsConnecting = false;
-                                host.LastRecvUtc = DateTime.UtcNow;
-                            }
-
-                            // ★ 修复：连接成功后同步更新UI状态为在线
-                            Action markOnline = () =>
-                            {
-                                host.OnlineStatus = "在线";
-                                objectListView.RefreshObject(host);
-                            };
-                            if (objectListView.InvokeRequired)
-                                objectListView.Invoke(markOnline);
-                            else
-                                markOnline();
-
-                            AppendLog($"[{host.HostName}] 上线 → 控制连接已就绪");
-                            onConnected?.Invoke();
-                            RecvLoop(client);
+                            try { client.Close(); } catch { }
                             return;
                         }
-                        catch (Exception ex) when (retry < 2)
-                        {
-                            AppendLog($"[{host.HostName}] 连接失败({retry + 1}/3): {ex.Message}");
-                            Thread.Sleep(500);
-                        }
+                        host.Client = client;
+                        host.IsConnecting = false;
+                        host.LastRecvUtc = DateTime.UtcNow;
                     }
-                    AppendLog($"[{host.HostName}] 重试3次均失败，等待下次轮询触发");
+
+                    // ★ 连接成功后同步更新UI状态为在线
+                    Action markOnline = () =>
+                    {
+                        host.OnlineStatus = "在线";
+                        objectListView.RefreshObject(host);
+                    };
+                    if (objectListView.InvokeRequired)
+                        objectListView.Invoke(markOnline);
+                    else
+                        markOnline();
+
+                    AppendLog($"[{host.HostName}] 上线 → 控制连接已就绪");
+                    onConnected?.Invoke();
+                    RecvLoop(client);
                 }
                 catch (Exception ex)
                 {
-                    AppendLog($"[{host.HostName}] 控制连接建立失败: {ex.Message}");
+                    AppendLog($"[{host.HostName}] 本次配对未成功: {ex.Message}（轮询会继续）");
                 }
                 finally
                 {
@@ -3672,19 +3511,14 @@ namespace Fortodesk
             {
                 return;
             }
-            // ★ 双击重连：先取消正在进行的自动重连循环，再作废旧连接发起新的
+            // ★ 双击重连：作废旧连接，立刻发起一次新的配对
             // 作废靠代次递增——旧连接线程退出/收尾时发现代次过期就不再触碰
             // 本机状态，不再需要原先 Sleep(150)+强清 IsConnecting 的撬锁做法
-            CancellationTokenSource oldCts = null;
             lock (host)
             {
-                oldCts = host.ReconnectCts;
-                host.ReconnectCts = null;
-                host.IsReconnecting = false;
                 host.ConnGeneration++;
                 host.IsConnecting = false;
             }
-            try { oldCts?.Cancel(); } catch { }
 
             try { host.Client?.Close(); } catch { }
             host.Client = null;
