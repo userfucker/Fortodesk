@@ -18,7 +18,23 @@ namespace Fortodesk
         private const int FILE_PORT = 9001; // 文件传输专用端口
         private const int FILE_SEND_PORT = 9002; // 控制端发文件给被控端专用端口
 
-        private readonly object _sendLock = new object(); // 发送锁，防止多线程同时发包
+        // ★ 发送锁改为按连接一把（C11）：原先全控制端共用一把锁，
+        // 一台被控端的发送卡住会拖住所有机器；按 NetworkStream 实例
+        // 分锁后互不影响（SendPacket 是唯一的 9003 发送出口）
+        private readonly System.Runtime.CompilerServices.ConditionalWeakTable<NetworkStream, object>
+            _streamSendLocks = new System.Runtime.CompilerServices.ConditionalWeakTable<NetworkStream, object>();
+
+        // ★ 主机列表锁（C7）：列表的结构性写入都在 UI 线程，但接收
+        // 线程会并发 Find/快照——List<T> 在扩容瞬间被并发读会撕裂。
+        // 后台读一律走 FindHostByClient/SnapshotHosts（内部加锁），
+        // UI 侧的 Add/Remove 也在同一把锁里做
+        private readonly object _hostListLock = new object();
+
+        // ★ 关窗标志（C14）：置位后 AppendLog/看门狗停手，
+        // 不再往正在释放的窗体上投递
+        private volatile bool _closing = false;
+        private int _logLinesSinceTrim = 0;
+        private ImagePreviewForm _previewForm;
 
         // ★ 改用存client的方式，key=UniqueId，value=上一次的TcpClient
         private readonly System.Collections.Generic.Dictionary<string, TcpClient>
@@ -266,6 +282,15 @@ namespace Fortodesk
             // 跳变时武装，持续在册但配不上的机器不会被反复刷回"在线"
             public bool InServerList { get; set; } = false;
 
+            /// <summary>
+            /// 指令发送队列（C11）：每台主机一个队列，指令严格按入队
+            /// 顺序由该主机自己的泵串行发出；SendPumpActive 是泵的
+            /// 运行标志（0=停，1=运行中）
+            /// </summary>
+            public readonly System.Collections.Concurrent.ConcurrentQueue<System.Tuple<uint, byte[]>>
+                SendQueue = new System.Collections.Concurrent.ConcurrentQueue<System.Tuple<uint, byte[]>>();
+            public int SendPumpActive = 0;
+
             public string Products { get; set; }
 
         }
@@ -329,6 +354,19 @@ namespace Fortodesk
 
         private System.Threading.Timer _hbWatchdogTimer;
 
+        // ★ 列表并发帮助方法（C7）：后台线程读列表一律走这里（内部加锁）
+        private HostInfo FindHostByClient(TcpClient client)
+        {
+            if (client == null) return null;
+            lock (_hostListLock) { return _hostList.Find(h => h.Client == client); }
+        }
+
+        private System.Collections.Generic.List<HostInfo> SnapshotHosts()
+        {
+            lock (_hostListLock)
+            { return new System.Collections.Generic.List<HostInfo>(_hostList); }
+        }
+
         // ★ 9003存活看门狗：每1秒检查一遍"在线"机器，超过HB9003_TIMEOUT_SEC
         // 没收到任何包（心跳每1秒一包，丢3个即判死）就关掉那条连接——
         // RecvLoop随即退出并走重连流程。治被控端断网时中转把连接半死地
@@ -336,9 +374,10 @@ namespace Fortodesk
         // 离线与否由服务器名单决定，重连永远不停（永不判死）
         private void Watchdog9003Tick()
         {
+            if (_closing) return;
             try
             {
-                HostInfo[] snapshot = _hostList.ToArray();
+                HostInfo[] snapshot = SnapshotHosts().ToArray();
                 DateTime now = DateTime.UtcNow;
                 foreach (HostInfo h in snapshot)
                 {
@@ -404,7 +443,10 @@ namespace Fortodesk
         {
             TcpClient client = new TcpClient();
             client.SendTimeout = 5000;
-            client.ReceiveTimeout = 0;
+            // ★ 接收超时 10 秒（C17）：保活每 2 秒发一次查询、服务器
+            // 必回名单，10 秒无回包就是连接已半死——原先超时为 0，
+            // 半死连接永远阻塞在读上，外层重连永远轮不到，名单冻结
+            client.ReceiveTimeout = 10000;
 
             try
             {
@@ -696,6 +738,17 @@ namespace Fortodesk
                         existing.DiscoveredUtc = DateTime.UtcNow;
                         objectListView.RefreshObject(existing);
                     }
+                    // ★ 名单每 2 秒同步一轮：字段没变就不刷新行
+                    // （C22）——原先每台机器每轮都 RefreshObject，
+                    // 机器一多就是无谓的全表重绘
+                    bool infoChanged =
+                        existing.WanIp != host.WanIp ||
+                        existing.LanIp != host.LanIp ||
+                        existing.CpuInfo != host.CpuInfo ||
+                        existing.MemoryInfo != host.MemoryInfo ||
+                        existing.DiskInfo != host.DiskInfo ||
+                        existing.HostName != host.HostName ||
+                        existing.Products != host.Products;
                     existing.WanIp = host.WanIp;
                     existing.LanIp = host.LanIp;
                     existing.CpuInfo = host.CpuInfo;
@@ -703,7 +756,7 @@ namespace Fortodesk
                     existing.DiskInfo = host.DiskInfo;
                     existing.HostName = host.HostName;
                     existing.Products = host.Products;
-                    objectListView.RefreshObject(existing);
+                    if (infoChanged) objectListView.RefreshObject(existing);
 
                     if (autoConnect &&
                         (existing.Client == null || !existing.Client.Connected) &&
@@ -725,7 +778,7 @@ namespace Fortodesk
                     host.OnlineConfirmed = false;
                     host.DiscoveredUtc = DateTime.UtcNow;
                     host.Id = ++_hostIdCounter;
-                    _hostList.Add(host);
+                    lock (_hostListLock) { _hostList.Add(host); }
                     objectListView.SetObjects(_hostList);
                     ConnectToAgent(host); // 新设备第一次直接连，不需要冷却判断
                 }
@@ -755,11 +808,11 @@ namespace Fortodesk
                 bool changed = false;
 
                 // ★ 清理UniqueId为空的脏数据
-                int removed = _hostList.RemoveAll(h => string.IsNullOrEmpty(h.UniqueId));
+                int removed; lock (_hostListLock) { removed = _hostList.RemoveAll(h => string.IsNullOrEmpty(h.UniqueId)); }
                 if (removed > 0) changed = true;
 
                 // ★ 同一UniqueId有多条记录时去重，保留在线的那条，没有在线的保留最后一条
-                var grouped = _hostList.GroupBy(h => h.UniqueId).ToList();
+                var grouped = SnapshotHosts().GroupBy(h => h.UniqueId).ToList();
                 foreach (var group in grouped)
                 {
                     var list = group.ToList();
@@ -768,7 +821,7 @@ namespace Fortodesk
                     foreach (var dup in list.Where(h => h != keep))
                     {
                         try { dup.Client?.Close(); } catch { }
-                        _hostList.Remove(dup);
+                        lock (_hostListLock) { _hostList.Remove(dup); }
                         changed = true;
                     }
                 }
@@ -904,7 +957,7 @@ namespace Fortodesk
                 uint cmd; byte[] data;
                 if (!RecvPacket(stream, out cmd, out data)) break;
                 // ★ 任何包都刷新存活时间（9003心跳每1秒一包，看门狗靠它判死活）
-                HostInfo hh = _hostList.Find(h => h.Client == client);
+                HostInfo hh = FindHostByClient(client);
                 if (hh != null) hh.LastRecvUtc = DateTime.UtcNow;
 
                 if (!confirmed)
@@ -931,7 +984,7 @@ namespace Fortodesk
             if (!confirmed)
             {
                 // 夭折配对：静默清理，不标状态、不打日志，轮询会继续在后台重试
-                HostInfo ghost = _hostList.Find(h => h.Client == client);
+                HostInfo ghost = FindHostByClient(client);
                 if (ghost != null) ghost.Client = null;
                 return;
             }
@@ -982,7 +1035,7 @@ namespace Fortodesk
             string uniqueId = null;
             if (client != null)
             {
-                HostInfo h = _hostList.Find(x => x.Client == client);
+                HostInfo h = FindHostByClient(client);
                 if (h != null) uniqueId = h.UniqueId;
             }
 
@@ -1050,7 +1103,7 @@ namespace Fortodesk
             string uniqueId = null;
             if (client != null)
             {
-                HostInfo h = _hostList.Find(x => x.Client == client);
+                HostInfo h = FindHostByClient(client);
                 if (h != null) uniqueId = h.UniqueId;
             }
             if (uniqueId == null)
@@ -1123,7 +1176,7 @@ namespace Fortodesk
             return $"{s}秒";
         }
 
-        private void HandleDownloadProgress(byte[] data)
+        private void HandleDownloadProgress(byte[] data, TcpClient fromClient = null)
         {
             string msg = Encoding.UTF8.GetString(data);
             string[] parts = msg.Split('|');
@@ -1151,11 +1204,23 @@ namespace Fortodesk
                           $"大小: {FormatSize(downloaded)}  " +
                           $"保存至: {savedPath}（仅下载，未运行）");
 
-                HostInfo target = _hostList.Find(h =>
-                    !string.IsNullOrEmpty(h.HostName) &&
-                    (h.HostName == cpu ||
-                     cpu.StartsWith(h.HostName) ||
-                     h.HostName.StartsWith(cpu)));
+                // ★ 优先按连接认领（C15）：回报就是从这台机器自己的
+                // 9003 连接上来的，连接→主机是权威对应；原先按主机
+                // 名前缀在全表里猜，两台机器名互为前缀时会认领错台，
+                // 紧接着的启动项指令就发到错机器上。按连接找不到
+                // （老路径）时才退回名字匹配
+                HostInfo target = FindHostByClient(fromClient);
+                if (target == null)
+                {
+                    lock (_hostListLock)
+                    {
+                        target = _hostList.Find(h =>
+                            !string.IsNullOrEmpty(h.HostName) &&
+                            (h.HostName == cpu ||
+                             cpu.StartsWith(h.HostName) ||
+                             h.HostName.StartsWith(cpu)));
+                    }
+                }
 
                 // ★ 只有在_pendingStartupHosts里的host才触发启动项
                 bool shouldAddStartup = false;
@@ -1284,22 +1349,52 @@ namespace Fortodesk
                 AppendLog($"[{host?.HostName ?? "未知"}] 当前离线，无法发送指令");
                 return;
             }
-            TcpClient capturedClient = host.Client;
-            string capturedName = host.HostName;
 
-            Thread t = new Thread(() =>
+            // ★ 每台主机一个发送队列（C11）：指令严格按入队顺序由该
+            // 主机自己的泵串行发出——原先每条指令新建一个线程抢全局
+            // 锁，同机指令先后不保证、一台假死还拖住所有机器。现在
+            // 不同主机互不阻塞、同机顺序确定；泵取包时连接已换代的
+            // 顺着新连接发（永不判死），连接已断的直接丢弃
+            host.SendQueue.Enqueue(System.Tuple.Create(cmd, data));
+            if (System.Threading.Interlocked.Exchange(ref host.SendPumpActive, 1) == 0)
             {
-                try
+                Thread t = new Thread(() => SendPump(host));
+                t.IsBackground = true;
+                t.Start();
+            }
+        }
+
+        private void SendPump(HostInfo host)
+        {
+            try
+            {
+                System.Tuple<uint, byte[]> item;
+                while (host.SendQueue.TryDequeue(out item))
                 {
-                    SendPacket(capturedClient.GetStream(), cmd, data);
+                    TcpClient client = host.Client;
+                    if (client == null || !client.Connected) continue;
+                    try
+                    {
+                        SendPacket(client.GetStream(), item.Item1, item.Item2);
+                    }
+                    catch (Exception ex)
+                    {
+                        AppendLog($"[{host.HostName}] 发送失败: {ex.Message}");
+                    }
                 }
-                catch (Exception ex)
+            }
+            finally
+            {
+                System.Threading.Interlocked.Exchange(ref host.SendPumpActive, 0);
+                // 收尾竞态：刚置 0 就来了新指令的话，把泵再拉起来
+                if (!host.SendQueue.IsEmpty &&
+                    System.Threading.Interlocked.Exchange(ref host.SendPumpActive, 1) == 0)
                 {
-                    AppendLog($"[{capturedName}] 发送失败: {ex.Message}");
+                    Thread t = new Thread(() => SendPump(host));
+                    t.IsBackground = true;
+                    t.Start();
                 }
-            });
-            t.IsBackground = true;
-            t.Start();
+            }
         }
 
 
@@ -1324,10 +1419,36 @@ namespace Fortodesk
             long startOffset = BitConverter.ToInt64(offsetBuf, 0);
             string fnameUtf8 = Encoding.UTF8.GetString(beginData, 16, beginData.Length - 16);
 
-            string savePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, fnameUtf8);
+            // ★ 文件名来自被控端，先剥掉一切目录成分（C4）：原先原样
+            // 拼路径，给个 ..\..\ 就能写到程序目录外面
+            string safeName = Path.GetFileName(fnameUtf8);
+            if (string.IsNullOrEmpty(safeName))
+            {
+                AppendLog($"[文件接收] 文件名非法已跳过: {fnameUtf8}");
+                return;
+            }
+            string savePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, safeName);
             string partPath = savePath + ".part";
 
             AppendLog($"[文件接收] 开始: {fnameUtf8}  总大小: {totalSize / 1024} KB  续传偏移: {startOffset}");
+
+            // ★ 续传偏移必须与本地 .part 长度一致才敢 Append（C6）：
+            // 本地更长→截断到偏移处对齐；本地更短→中间缺着字节，
+            // 硬接必然是坏文件，放弃本次（.part 保留，下次再续）
+            if (startOffset > 0)
+            {
+                long localLen = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+                if (localLen > startOffset)
+                {
+                    using (var tf = new FileStream(partPath, FileMode.Open, FileAccess.Write))
+                        tf.SetLength(startOffset);
+                }
+                else if (localLen < startOffset)
+                {
+                    AppendLog($"[文件接收] 续传偏移不一致: 对端 {startOffset} / 本地 .part {localLen}，放弃本次接收");
+                    return;
+                }
+            }
 
             FileStream fs = null;
             try
@@ -1389,16 +1510,24 @@ namespace Fortodesk
                 fs.Close();
             }
 
-            // 重命名临时文件
-            if (File.Exists(savePath)) File.Delete(savePath);
-            File.Move(partPath, savePath);
+            // ★ 收满才改名（C3）：未收满保留 .part 待续传，不再把
+            // 半截文件冒充成完整文件
+            if (received == totalSize)
+            {
+                if (File.Exists(savePath)) File.Delete(savePath);
+                File.Move(partPath, savePath);
 
-            string ext = Path.GetExtension(fnameUtf8).ToLower();
-            AppendLog($"[文件接收完成] 保存路径: {savePath}  大小: {FormatSize(received)}");
+                AppendLog($"[文件接收完成] 保存路径: {savePath}  大小: {FormatSize(received)}");
 
-            // 图片自动打开
-            if (ext == ".jpg" || ext == ".bmp" || ext == ".png")
-                System.Diagnostics.Process.Start(savePath);
+                // 图片走内置预览（C24），不再拉外部看图器
+                string ext = Path.GetExtension(safeName).ToLower();
+                if (ext == ".jpg" || ext == ".bmp" || ext == ".png")
+                    ShowImagePreview(savePath);
+            }
+            else
+            {
+                AppendLog($"[文件接收未完成] {fnameUtf8}  已收 {FormatSize(received)}/{FormatSize(totalSize)}，保留 .part 待续传");
+            }
         }
 
 
@@ -1411,7 +1540,7 @@ namespace Fortodesk
             string tag = "";
             if (client != null)
             {
-                HostInfo h = _hostList.Find(x => x.Client == client);
+                HostInfo h = FindHostByClient(client);
                 if (h != null) tag = $"[{h.HostName}] ";
             }
 
@@ -1446,7 +1575,7 @@ namespace Fortodesk
                     HandleOpenResult(data, tag);
                     break;
                 case CMD_DOWNLOAD_PROGRESS:
-                    HandleDownloadProgress(data);
+                    HandleDownloadProgress(data, client);
                     break;
                 case CMD_LIST_DIR_RES:
                     HandleDirResult(data);
@@ -1592,7 +1721,7 @@ namespace Fortodesk
                     // 真实数据流，直接算确认在线）
                     host.OnlineConfirmed = true;
                     host.Id = ++_hostIdCounter;
-                    _hostList.Add(host);
+                    lock (_hostListLock) { _hostList.Add(host); }
                     objectListView.SetObjects(_hostList);
                     AppendLog($"[{host.HostName}] 上线");
                 }
@@ -2013,7 +2142,10 @@ namespace Fortodesk
         // =========================
         private void SendPacket(NetworkStream stream, uint cmd, byte[] data)
         {
-            lock (_sendLock)
+            // ★ 按连接分锁（C11）：只串行同一条连接上的发送，
+            // 不同机器互不阻塞
+            object streamLock = _streamSendLocks.GetValue(stream, s => new object());
+            lock (streamLock)
             {
                 byte[] magic = BitConverter.GetBytes(
                     IPAddress.HostToNetworkOrder(unchecked((int)MAGIC)));
@@ -2055,6 +2187,14 @@ namespace Fortodesk
                 int dataLen = IPAddress.NetworkToHostOrder(
                     BitConverter.ToInt32(hdr, 8));
 
+                // ★ 长度上限（C1）：原先对端报多少就分配多少——一个
+                // 假包头就能让控制端尝试分配约 2GB 或被拖死。三端里
+                // 服务器和被控端都已有上限，这里补齐：正常包最大是
+                // 512KB 文件块和 MB 级的截图/列表，64MB 余量足够
+                const int MAX_PACKET_LEN = 64 * 1024 * 1024;
+                if (dataLen < 0 || dataLen > MAX_PACKET_LEN)
+                    return false;
+
                 data = dataLen > 0
                     ? RecvAll(stream, dataLen)
                     : new byte[0];
@@ -2094,11 +2234,17 @@ namespace Fortodesk
         // =========================
         public void AppendLog(string msg)
         {
+            // ★ 关窗后迟到的日志直接丢弃（C14）：原先同步 Invoke 往
+            // 正在释放的窗体投递会抛异常、卡死后台线程；改 BeginInvoke
+            // 异步投递，后台线程不再被 UI 卡住
+            if (_closing) return;
             if (richTextBoxPlus1.InvokeRequired)
             {
-                richTextBoxPlus1.Invoke(new Action(() => AppendLog(msg)));
+                try { richTextBoxPlus1.BeginInvoke(new Action(() => AppendLog(msg))); }
+                catch { }
                 return;
             }
+            if (richTextBoxPlus1.IsDisposed) return;
 
             Color color;
             string prefix;
@@ -2146,6 +2292,31 @@ namespace Fortodesk
             }
 
             richTextBoxPlus1.AppendText(prefix + msg + "\r\n", color);
+
+            // ★ 日志上限（C14）：每 100 条检查一次，超过 3000 行裁掉
+            // 最旧的——原先无限增长，长跑内存和句柄一起涨
+            if (++_logLinesSinceTrim >= 100)
+            {
+                _logLinesSinceTrim = 0;
+                richTextBoxPlus1.TrimToMaxLines(3000);
+            }
+        }
+
+        // ★ 内置图片预览（C24）：截图和收到的图片都走这里——单窗口
+        // 复用、新图替换旧图；原先每张都用外部看图器打开，连截
+        // 几张就开一排窗口
+        private void ShowImagePreview(string path)
+        {
+            if (InvokeRequired)
+            {
+                try { BeginInvoke(new Action(() => ShowImagePreview(path))); }
+                catch { }
+                return;
+            }
+            if (_closing || IsDisposed) return;
+            if (_previewForm == null || _previewForm.IsDisposed)
+                _previewForm = new ImagePreviewForm();
+            _previewForm.ShowImage(path, "图片预览 - " + Path.GetFileName(path));
         }
 
         // =========================
@@ -2153,6 +2324,26 @@ namespace Fortodesk
         // =========================
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
+            // ★ 关窗收尾（C14）：原先只调 base，后台线程/连接全靠进程
+            // 退出硬收，迟到的日志还会往已释放的窗体上撞。这里先置
+            // 关闭标志（AppendLog/看门狗据此停手），停看门狗，再关掉
+            // 9000 查询连接和所有 9003 连接，各接收循环自然退出；
+            // 后台线程都是 IsBackground，进程随主窗体关闭而退出
+            _closing = true;
+            try { _hbWatchdogTimer?.Dispose(); } catch { }
+            try
+            {
+                lock (_relayQueryLock)
+                {
+                    try { _relayQueryClient?.Close(); } catch { }
+                    _relayQueryClient = null;
+                }
+            }
+            catch { }
+            foreach (var h in SnapshotHosts())
+            {
+                try { h.Client?.Close(); } catch { }
+            }
             base.OnFormClosing(e);
         }
 
@@ -2186,6 +2377,7 @@ namespace Fortodesk
             Thread t = new Thread(() =>
             {
                 long sent = 0;
+                TcpClient client = null;
                 try
                 {
                     System.Threading.Thread.Sleep(500); // 等被控端连9002
@@ -2193,7 +2385,7 @@ namespace Fortodesk
                     long totalSize = new System.IO.FileInfo(localPath).Length;
                     byte[] nameBytes = Encoding.UTF8.GetBytes(fileName);
 
-                    TcpClient client = new TcpClient();
+                    client = new TcpClient();
                     client.SendBufferSize = 4 * 1024 * 1024;
                     client.ReceiveBufferSize = 4 * 1024 * 1024;
                     client.Connect(RELAY_IP, FILE_SEND_PORT); // 9002
@@ -2253,12 +2445,36 @@ namespace Fortodesk
                     }
 
                     SendPacketDirect(stream, CMD_FILE_END, new byte[0]);
-                    AppendLog($"[{host.HostName}] [文件发送完成] {fileName}  {FormatSize(sent)}");
+
+                    // ★ 三态回执（批次 4 后半）：字节进本机发送缓冲不
+                    // 等于被控端落盘——被控端收满改名后会在文件通道回
+                    // CMD_SEND_FILE_RES。三态：已发送待确认 → 成功/失败；
+                    // 旧版被控端不回执，30 秒超时按"已发送未确认"收尾，
+                    // 不误报失败（混合版本兼容）
+                    AppendLog($"[{host.HostName}] [文件已发送，等待被控端确认] {fileName}  {FormatSize(sent)}");
+                    client.ReceiveTimeout = 30000;
+                    uint resCmd; byte[] resData;
+                    if (RecvPacket(stream, out resCmd, out resData) && resCmd == CMD_SEND_FILE_RES)
+                    {
+                        string res = Encoding.UTF8.GetString(resData);
+                        if (res.StartsWith("OK|"))
+                            AppendLog($"[{host.HostName}] [文件发送成功] {fileName}  被控端回执: {res}");
+                        else
+                            AppendLog($"[{host.HostName}] [文件发送失败] {fileName}  被控端回执: {res}");
+                    }
+                    else
+                    {
+                        AppendLog($"[{host.HostName}] [文件发送完成] {fileName}  {FormatSize(sent)}（未收到被控端回执，可能为旧版被控端）");
+                    }
                     client.Close();
                 }
                 catch (Exception ex)
                 {
                     AppendLog($"[{host.HostName}] [文件发送失败] {ex.Message}");
+                }
+                finally
+                {
+                    try { client?.Close(); } catch { }
                 }
             });
             t.IsBackground = true;
@@ -2315,6 +2531,22 @@ namespace Fortodesk
                 string partPath = savePath + ".part";
                 AppendLog($"[文件接收] 开始: {fnameUtf8}  总大小: {FormatSize(totalSize)}  保存至: {savePath}");
 
+                // ★ 续传偏移与本地 .part 长度对齐（C6，同 HandleFileBegin）
+                if (startOffset > 0)
+                {
+                    long localLen = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+                    if (localLen > startOffset)
+                    {
+                        using (var tf = new FileStream(partPath, FileMode.Open, FileAccess.Write))
+                            tf.SetLength(startOffset);
+                    }
+                    else if (localLen < startOffset)
+                    {
+                        AppendLog($"[文件接收] 续传偏移不一致: 对端 {startOffset} / 本地 .part {localLen}，放弃本次接收");
+                        return;
+                    }
+                }
+
                 FileStream fs = null;
                 try
                 {
@@ -2356,13 +2588,21 @@ namespace Fortodesk
                 }
                 finally { fs.Close(); }
 
-                if (File.Exists(savePath)) File.Delete(savePath);
-                File.Move(partPath, savePath);
-                AppendLog($"[文件接收完成] {savePath}  大小: {FormatSize(received)}");
+                // ★ 收满才改名（C3），图片走内置预览（C24）
+                if (received == totalSize)
+                {
+                    if (File.Exists(savePath)) File.Delete(savePath);
+                    File.Move(partPath, savePath);
+                    AppendLog($"[文件接收完成] {savePath}  大小: {FormatSize(received)}");
 
-                string ext = Path.GetExtension(fnameUtf8).ToLower();
-                if (ext == ".jpg" || ext == ".bmp" || ext == ".png")
-                    System.Diagnostics.Process.Start(savePath);
+                    string ext = Path.GetExtension(fnameUtf8).ToLower();
+                    if (ext == ".jpg" || ext == ".bmp" || ext == ".png")
+                        ShowImagePreview(savePath);
+                }
+                else
+                {
+                    AppendLog($"[文件接收未完成] {fnameUtf8}  已收 {FormatSize(received)}/{FormatSize(totalSize)}，保留 .part 待续传");
+                }
             }
             catch (Exception ex)
             {
@@ -2377,9 +2617,11 @@ namespace Fortodesk
         // 接收文件并保存到指定目录（ReceiveFileForm使用）
         public void WaitAndRecvFileToDir(long resumeOffset, string saveDir, string uniqueId = "")
         {
+            TcpClient clientRef = null;
             try
             {
                 TcpClient client = new TcpClient();
+                clientRef = client;
                 client.SendBufferSize = 1024 * 1024;
                 client.ReceiveBufferSize = 1024 * 1024;
                 client.Connect(RELAY_IP, FILE_PORT);
@@ -2408,6 +2650,22 @@ namespace Fortodesk
                 string partPath = savePath + ".part";
                 AppendLog($"[文件接收] 开始: {fnameUtf8}  保存至: {savePath}");
 
+                // ★ 续传偏移与本地 .part 长度对齐（C6，同 HandleFileBegin）
+                if (startOffset > 0)
+                {
+                    long localLen = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+                    if (localLen > startOffset)
+                    {
+                        using (var tf = new FileStream(partPath, FileMode.Open, FileAccess.Write))
+                            tf.SetLength(startOffset);
+                    }
+                    else if (localLen < startOffset)
+                    {
+                        AppendLog($"[文件接收] 续传偏移不一致: 对端 {startOffset} / 本地 .part {localLen}，放弃本次接收");
+                        return;
+                    }
+                }
+
                 FileStream fs = new FileStream(partPath,
                     startOffset > 0 ? FileMode.Append : FileMode.Create,
                     FileAccess.Write);
@@ -2426,19 +2684,33 @@ namespace Fortodesk
                 }
                 finally { fs.Close(); }
 
-                if (File.Exists(savePath)) File.Delete(savePath);
-                File.Move(partPath, savePath);
-                AppendLog($"[文件接收完成] {savePath}  大小: {FormatSize(received)}");
+                // ★ 收满才改名（C3），图片走内置预览（C24）
+                if (received == totalSize)
+                {
+                    if (File.Exists(savePath)) File.Delete(savePath);
+                    File.Move(partPath, savePath);
+                    AppendLog($"[文件接收完成] {savePath}  大小: {FormatSize(received)}");
 
-                string ext = Path.GetExtension(fnameUtf8).ToLower();
-                if (ext == ".jpg" || ext == ".bmp" || ext == ".png")
-                    System.Diagnostics.Process.Start(savePath);
+                    string ext = Path.GetExtension(fnameUtf8).ToLower();
+                    if (ext == ".jpg" || ext == ".bmp" || ext == ".png")
+                        ShowImagePreview(savePath);
+                }
+                else
+                {
+                    AppendLog($"[文件接收未完成] {fnameUtf8}  已收 {FormatSize(received)}/{FormatSize(totalSize)}，保留 .part 待续传");
+                }
 
                 client.Close();
             }
             catch (Exception ex)
             {
                 AppendLog("[文件接收] 失败: " + ex.Message);
+            }
+            finally
+            {
+                // ★ 异常路径也关连接（C12）：原先 client 只在正常路径
+                // 末尾关，任何中途异常/return 都漏一个连接
+                try { clientRef?.Close(); } catch { }
             }
         }
 
@@ -2489,6 +2761,15 @@ namespace Fortodesk
 
                 int totalFiles = state.TotalFiles;
                 string dirName = state.DirName;
+
+                // ★ 文件数来自被控端，先验上限再开工（C13）：异常值
+                // （负数/天文数字）原先会让 CountdownEvent 抛异常或
+                // 直接开爆线程；放弃时也不通知被控端开始发送
+                if (totalFiles <= 0 || totalFiles > 10000)
+                {
+                    AppendLog($"[目录传输] 文件数异常({totalFiles})，放弃 taskId={dirTaskId}");
+                    return;
+                }
                 AppendLog($"[{host.HostName}] [目录传输] 开始接收: {dirName}  共 {totalFiles} 个文件");
 
                 SendCmdToHost(host, CMD_DIR_READY, Encoding.UTF8.GetBytes(dirTaskId));
@@ -2496,7 +2777,10 @@ namespace Fortodesk
                 // ★ 等被控端收到CMD_DIR_READY并连上relay
                 Thread.Sleep(100);
 
+                // ★ 并发压到 4 路（C13）：原先按被控端报的文件数直接
+                // 开同等数量的线程+连接，几百个文件就是几百条线程
                 using (var countdown = new System.Threading.CountdownEvent(totalFiles))
+                using (var gate = new System.Threading.SemaphoreSlim(4))
                 {
                     for (int i = 0; i < totalFiles; i++)
                     {
@@ -2507,6 +2791,7 @@ namespace Fortodesk
 
                         Thread ft = new Thread(() =>
                         {
+                            gate.Wait();
                             try
                             {
                                 RecvOneDirFile(host.UniqueId, fileTaskId, capturedDirName,
@@ -2514,6 +2799,7 @@ namespace Fortodesk
                             }
                             finally
                             {
+                                gate.Release();
                                 countdown.Signal();
                             }
                         });
@@ -2596,8 +2882,31 @@ namespace Fortodesk
             // 文件名含相对路径，如 "MyDir\sub\file.txt"
             string relPath = Encoding.UTF8.GetString(beginData, 16, beginData.Length - 16);
 
-            // 保存路径：程序目录 + 相对路径，自动创建子目录
-            string savePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, relPath);
+            // ★ 相对路径来自被控端，逐段剔除 ".." 和 "." 再拼（C4）：
+            // 原先直接 Path.Combine，一个 ..\..\ 就能写出程序目录；
+            // 拼完再验一次必须落在程序目录内，双保险
+            string[] segs = relPath.Split(new[] { '\\', '/' },
+                StringSplitOptions.RemoveEmptyEntries);
+            var safeSegs = new System.Collections.Generic.List<string>();
+            foreach (var s in segs)
+            {
+                if (s != "." && s != "..") safeSegs.Add(s);
+            }
+            if (safeSegs.Count == 0)
+            {
+                AppendLog($"[目录传输] 非法相对路径已跳过: {relPath}");
+                return;
+            }
+            string savePath = Path.Combine(
+                AppDomain.CurrentDomain.BaseDirectory,
+                string.Join("\\", safeSegs));
+            string baseFull = Path.GetFullPath(AppDomain.CurrentDomain.BaseDirectory);
+            if (!Path.GetFullPath(savePath).StartsWith(baseFull,
+                    StringComparison.OrdinalIgnoreCase))
+            {
+                AppendLog($"[目录传输] 路径越界已跳过: {relPath}");
+                return;
+            }
             string saveDir = Path.GetDirectoryName(savePath);
             if (!Directory.Exists(saveDir)) Directory.CreateDirectory(saveDir);
 
@@ -2643,10 +2952,18 @@ namespace Fortodesk
             }
             finally { fs.Close(); }
 
-            if (File.Exists(savePath)) File.Delete(savePath);
-            File.Move(partPath, savePath);
+            // ★ 收满才改名（C3）：未收满保留 .part 并如实报未完成
+            if (received == totalSize)
+            {
+                if (File.Exists(savePath)) File.Delete(savePath);
+                File.Move(partPath, savePath);
 
-            AppendLog($"[目录传输] ({fileIndex + 1}/{totalFiles}) 完成: {relPath}  {FormatSize(received)}");
+                AppendLog($"[目录传输] ({fileIndex + 1}/{totalFiles}) 完成: {relPath}  {FormatSize(received)}");
+            }
+            else
+            {
+                AppendLog($"[目录传输] ({fileIndex + 1}/{totalFiles}) 未完成: {relPath}  已收 {FormatSize(received)}/{FormatSize(totalSize)}，保留 .part");
+            }
         }
 
         // 接收目录中单个文件（每个文件独立线程调用）
@@ -3512,6 +3829,7 @@ namespace Fortodesk
                     client.Client.IOControl(IOControlCode.KeepAliveValues, keepAliveValues, null);
 
                     client.Connect(RELAY_IP, CMD_PORT);
+                    client.SendTimeout = 10000; // ★ 发送超时（C11）：防假死连接把发送永久挂住
                     NetworkStream stream = client.GetStream();
 
                     byte[] idBytes = Encoding.UTF8.GetBytes(host.UniqueId);

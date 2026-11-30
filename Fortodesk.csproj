@@ -67,6 +67,7 @@
     <Compile Include="MainForm.Designer.cs">
       <DependentUpon>MainForm.cs</DependentUpon>
     </Compile>
+    <Compile Include="ImagePreviewForm.cs" />
     <Compile Include="ObjectListView\CellEditing\CellEditKeyEngine.cs" />
     <Compile Include="ObjectListView\CellEditing\CellEditors.cs" />
     <Compile Include="ObjectListView\CellEditing\EditorRegistry.cs" />

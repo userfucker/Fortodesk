@@ -34,8 +34,12 @@ namespace Fortodesk
             foreach (var label in PathLabels)
                 comboBox1.Items.Add(label);
 
-            comboBox1.SelectedIndex = 1;
+            // ★ 默认选被控端桌面：先挂事件再设索引，让初始化就触发一次
+            // 选中事件把 USER_DESKTOP 填进 textBox2——原先先设索引后挂
+            // 事件，窗体打开时下拉框显示"当前用户桌面"但保存路径其实
+            // 是空的，还得手动再选一次才生效
             comboBox1.SelectedIndexChanged += ComboBox1_SelectedIndexChanged;
+            comboBox1.SelectedIndex = 1;
 
             // ===== 新增：支持拖拽文件到 textBox1 =====
             textBox1.AllowDrop = true;
