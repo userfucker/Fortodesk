@@ -336,7 +336,7 @@ namespace Fortodesk
                     TcpClient c = h.Client;
                     if (c == null) continue;
                     if ((now - h.LastRecvUtc).TotalSeconds <= HB9003_TIMEOUT_SEC) continue;
-                    AppendLog($"[{h.HostName}] 9003超过{HB9003_TIMEOUT_SEC}秒无数据，判定连接已死，断开重连");
+                    // 静默掐线，不打日志：后续的"连接断开"一行就够了
                     try { c.Close(); } catch { }
                 }
             }
@@ -849,9 +849,15 @@ namespace Fortodesk
         // =========================
         // 接收循环
         // =========================
-        private void RecvLoop(TcpClient client)
+        // ★ 首包确认制：配对成功不等于上线。进来时接收超时为3秒，收到
+        // 第一个包（被控端心跳1秒一包，真连接必到）才确认上线——在此
+        // 之前不标"在线"、不打上线日志；3秒无包说明是断网抖动造成的
+        // 夭折配对（服务器配上了、通道实际不通），静默清理不留日志。
+        // 确认后超时清零，转入正常接收
+        private void RecvLoop(TcpClient client, HostInfo host, Action onConnected)
         {
             NetworkStream stream = client.GetStream();
+            bool confirmed = false;
             while (true)
             {
                 uint cmd; byte[] data;
@@ -859,7 +865,33 @@ namespace Fortodesk
                 // ★ 任何包都刷新存活时间（9003心跳每1秒一包，看门狗靠它判死活）
                 HostInfo hh = _hostList.Find(h => h.Client == client);
                 if (hh != null) hh.LastRecvUtc = DateTime.UtcNow;
+
+                if (!confirmed)
+                {
+                    confirmed = true;
+                    client.ReceiveTimeout = 0;
+                    Action markOnline = () =>
+                    {
+                        host.OnlineStatus = "在线";
+                        objectListView.RefreshObject(host);
+                    };
+                    if (objectListView.InvokeRequired)
+                        objectListView.Invoke(markOnline);
+                    else
+                        markOnline();
+                    AppendLog($"[{host.HostName}] 上线 → 控制连接已就绪");
+                    onConnected?.Invoke();
+                }
+
                 DispatchCommand(cmd, data, client);
+            }
+
+            if (!confirmed)
+            {
+                // 夭折配对：静默清理，不标状态、不打日志，轮询会继续在后台重试
+                HostInfo ghost = _hostList.Find(h => h.Client == client);
+                if (ghost != null) ghost.Client = null;
+                return;
             }
 
             // ★ RecvLoop退出时不标"离线"，只标"重连中"：
@@ -875,7 +907,7 @@ namespace Fortodesk
                     target.OnlineStatus = "重连中";
                     target.IsConnecting = false;
                     objectListView.RefreshObject(target);
-                    AppendLog($"[{target.HostName}] 连接断开，等待轮询重连...");
+                    AppendLog($"[{target.HostName}] 连接断开");
 
                     if (_browsingHost != null && _browsingHost.UniqueId == target.UniqueId)
                     {
@@ -3452,8 +3484,6 @@ namespace Fortodesk
                         throw new Exception("服务器未确认配对");
                     }
 
-                    client.ReceiveTimeout = 0;
-
                     // ★ 赋值前先比代次：本次尝试若已被更新的连接作废
                     // （如用户双击重连），关掉自己这条，不许顶掉新连接；
                     // 配对成功即清 IsConnecting，它只表示"正在建立"
@@ -3469,24 +3499,15 @@ namespace Fortodesk
                         host.LastRecvUtc = DateTime.UtcNow;
                     }
 
-                    // ★ 连接成功后同步更新UI状态为在线
-                    Action markOnline = () =>
-                    {
-                        host.OnlineStatus = "在线";
-                        objectListView.RefreshObject(host);
-                    };
-                    if (objectListView.InvokeRequired)
-                        objectListView.Invoke(markOnline);
-                    else
-                        markOnline();
-
-                    AppendLog($"[{host.HostName}] 上线 → 控制连接已就绪");
-                    onConnected?.Invoke();
-                    RecvLoop(client);
+                    // ★ 配对成功先不算上线：接收超时设3秒，进RecvLoop等首包
+                    // 确认（心跳1秒一包，真连接必到）；无包的夭折配对由
+                    // RecvLoop静默清理。在线状态和上线日志都挪到首包确认处
+                    client.ReceiveTimeout = 3000;
+                    RecvLoop(client, host, onConnected);
                 }
-                catch (Exception ex)
+                catch (Exception)
                 {
-                    AppendLog($"[{host.HostName}] 本次配对未成功: {ex.Message}（轮询会继续）");
+                    // 配对未成功不打日志：轮询会一直在后台重试，状态看列表即可
                 }
                 finally
                 {
