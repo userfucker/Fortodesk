@@ -284,9 +284,6 @@ namespace Fortodesk
                     case "离线":
                         args.SubItem.ForeColor = Color.Red;
                         break;
-                    case "重连中":
-                        args.SubItem.ForeColor = Color.Orange;
-                        break;
                     default:
                         args.SubItem.ForeColor = objectListView.ForeColor;
                         break;
@@ -652,11 +649,8 @@ namespace Fortodesk
                 HostInfo existing = _hostList.Find(h => h.UniqueId == host.UniqueId);
                 if (existing != null)
                 {
-                    // ★ 在线状态只认9003实际连接：9000名单只更新信息字段，
-                    // 不再无条件写"在线"——否则9003刚断开标的"重连中"会被
-                    // 下一次名单同步刷回假在线（列表在线、发指令却说离线）
-                    if (existing.Client != null && existing.Client.Connected)
-                        existing.OnlineStatus = "在线";
+                    // ★ 这里不碰在线状态："在线"只由9003首包确认一处来标，
+                    // 9000名单同步只更新信息字段，杜绝一切假在线来源
                     existing.WanIp = host.WanIp;
                     existing.LanIp = host.LanIp;
                     existing.CpuInfo = host.CpuInfo;
@@ -678,9 +672,9 @@ namespace Fortodesk
                 }
                 else
                 {
-                    // ★ 新机器先标"重连中"：9000名单只证明被控端活着，
-                    // 9003配对成功后ConnectToAgent才标"在线"，避免假在线
-                    host.OnlineStatus = "重连中";
+                    // ★ 新机器先标"离线"：9000名单只证明被控端活着，
+                    // 9003首包确认后才标"在线"——状态只有在线/离线两态
+                    host.OnlineStatus = "离线";
                     host.Id = ++_hostIdCounter;
                     _hostList.Add(host);
                     objectListView.SetObjects(_hostList);
@@ -730,7 +724,7 @@ namespace Fortodesk
                     }
                 }
 
-                // ★ 标记不在本次在线列表里的为离线——"重连中"也不例外：
+                // ★ 标记不在本次在线列表里的为离线：
                 // 服务器把它踢出名单意味着它至少沉默了30秒，这个判定是权威的。
                 // 它若重新出现在名单里，下面的永续重连会立刻再把它拉起来，
                 // 所以标离线不是判死，只是如实显示当前状态
@@ -746,20 +740,15 @@ namespace Fortodesk
                     }
                 }
 
-                // ★ 永续重连（不判死）：在名单里、9003没连上、也没有连接或
-                // 重连正在进行的，每轮轮询（2秒）都再拉起一次配对——
-                // 网络恢复后秒级自愈，不再依赖双击。标签按9003实况：
-                // 没配上就是"重连中"，配上了ConnectToAgent才标"在线"
+                // ★ 永续重连（不判死）：在名单里、9003没连上、也没有配对
+                // 正在进行的，每轮轮询（2秒）都再拉起一次配对——
+                // 网络恢复后秒级自愈，不再依赖双击。配对期间状态保持
+                // "离线"，首包确认后才标"在线"，没有中间态
                 foreach (var h in _hostList)
                 {
                     if (!onlineIds.Contains(h.UniqueId)) continue;
                     if (h.IsConnecting) continue;
                     if (h.Client != null && h.Client.Connected) continue;
-                    if (h.OnlineStatus != "重连中")
-                    {
-                        h.OnlineStatus = "重连中";
-                        changed = true;
-                    }
                     ConnectToAgent(h);
                 }
 
@@ -788,8 +777,7 @@ namespace Fortodesk
                 foreach (var h in _hostList)
                 {
                     if (!onlineIds.Contains(h.UniqueId) &&
-                        h.OnlineStatus != "离线" &&
-                        h.OnlineStatus != "重连中")
+                        h.OnlineStatus != "离线")
                     {
                         h.OnlineStatus = "离线";
                         try { h.Client?.Close(); } catch { }
@@ -894,17 +882,16 @@ namespace Fortodesk
                 return;
             }
 
-            // ★ RecvLoop退出时不标"离线"，只标"重连中"：
-            // 退出可能是网络抖动而不是被控端真离线。重连不归这里管——
-            // 名单轮询（2秒一轮）发现它还在服务器名单里就会重新拉起配对；
-            // 它若被服务器踢出名单，轮询那边会标"离线"。状态只随实况翻转
+            // ★ RecvLoop退出直接标"离线"：状态只有在线/离线两态，
+            // 没有中间态。重连不归这里管——名单轮询（2秒一轮）发现它
+            // 还在服务器名单里就会重新拉起配对，首包确认后标回"在线"
             Action updateUi = () =>
             {
                 HostInfo target = _hostList.Find(h => h.Client == client);
                 if (target != null)
                 {
                     target.Client = null;
-                    target.OnlineStatus = "重连中";
+                    target.OnlineStatus = "离线";
                     target.IsConnecting = false;
                     objectListView.RefreshObject(target);
                     AppendLog($"[{target.HostName}] 连接断开");
@@ -1239,11 +1226,7 @@ namespace Fortodesk
         {
             if (host == null || host.Client == null || !host.Client.Connected)
             {
-                // ★ 区分"重连中"和"真正离线"，给出不同提示
-                if (host != null && host.OnlineStatus == "重连中")
-                    AppendLog($"[{host.HostName}] 正在重连中，指令暂时无法发送，请稍后重试");
-                else
-                    AppendLog($"[{host?.HostName ?? "未知"}] 当前离线，无法发送指令");
+                AppendLog($"[{host?.HostName ?? "未知"}] 当前离线，无法发送指令");
                 return;
             }
             TcpClient capturedClient = host.Client;
