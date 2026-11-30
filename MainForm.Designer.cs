@@ -563,7 +563,7 @@ namespace Fortodesk
             // 
             this.olv2.AspectName = "HostName";
             this.olv2.Text = "主机名";
-            this.olv2.Width = 160;
+            this.olv2.Width = 200;
             // 
             // olv3
             // 
@@ -575,7 +575,7 @@ namespace Fortodesk
             // 
             this.olv4.AspectName = "CpuInfo";
             this.olv4.Text = "CPU";
-            this.olv4.Width = 350;
+            this.olv4.Width = 200;
             // 
             // olv5
             // 
@@ -625,7 +625,7 @@ namespace Fortodesk
             // 
             this.olv11.AspectName = "Products";
             this.olv11.Text = "主板信息";
-            this.olv11.Width = 200;
+            this.olv11.Width = 350;
             // 
             // MainForm
             // 
