@@ -150,6 +150,7 @@ namespace Fortodesk
         private const uint CMD_HEARTBEAT = 0x30;
         private const uint CMD_HEARTBEAT_9003 = 0x3B; // 被控端9003通道心跳（每1秒一包，兼作存活信号）
         private const int HB9003_TIMEOUT_SEC = 3;     // 9003超过3秒无任何包（丢3个心跳）→ 连接已死，看门狗掐线重配
+        private const int OPTIMISTIC_ONLINE_SEC = 3;  // 新发现机器乐观"在线"的确认窗口：窗口内无9003首包确认则回落"离线"
         private const uint CMD_PAIR_OK = 0xF5;  // 服务端配对成功确认
         private const uint CMD_PAIR_FAIL = 0xF6;  // 服务端配对失败
         private const uint CMD_GET_INSTALLED = 0x2E;
@@ -253,6 +254,18 @@ namespace Fortodesk
             // ★ 9003最后收包时间（UTC）：任何包都刷新，看门狗据此判连接死活
             public DateTime LastRecvUtc { get; set; } = DateTime.UtcNow;
 
+            // ★ 9003是否已被真实数据流确认过（首包确认/9003注册包）：
+            // 新发现机器先乐观标"在线"（它刚在服务器名单出现，本身就是
+            // 9000注册活着的证据），未确认的"在线"只是乐观值
+            public bool OnlineConfirmed { get; set; } = false;
+
+            // ★ 本次发现时间（UTC）：乐观在线的计时起点
+            public DateTime DiscoveredUtc { get; set; } = DateTime.MinValue;
+
+            // ★ 上一轮服务器名单里是否在册：乐观在线只在"不在册→在册"
+            // 跳变时武装，持续在册但配不上的机器不会被反复刷回"在线"
+            public bool InServerList { get; set; } = false;
+
             public string Products { get; set; }
 
         }
@@ -330,6 +343,28 @@ namespace Fortodesk
                 foreach (HostInfo h in snapshot)
                 {
                     if (h.OnlineStatus != "在线") continue;
+                    // ★ 乐观在线回落：新发现先标"在线"，确认窗口内没等到
+                    // 9003首包确认就回落"离线"（静默，与夭折配对的静默
+                    // 清理一致）；已确认的在线走下面的心跳看门狗逻辑
+                    if (!h.OnlineConfirmed)
+                    {
+                        if (h.DiscoveredUtc != DateTime.MinValue &&
+                            (now - h.DiscoveredUtc).TotalSeconds > OPTIMISTIC_ONLINE_SEC)
+                        {
+                            HostInfo target = h;
+                            Action flip = () =>
+                            {
+                                if (target.OnlineStatus == "在线" && !target.OnlineConfirmed)
+                                {
+                                    target.OnlineStatus = "离线";
+                                    objectListView.RefreshObject(target);
+                                }
+                            };
+                            if (objectListView.InvokeRequired) objectListView.BeginInvoke(flip);
+                            else flip();
+                        }
+                        continue;
+                    }
                     TcpClient c = h.Client;
                     if (c == null) continue;
                     if ((now - h.LastRecvUtc).TotalSeconds <= HB9003_TIMEOUT_SEC) continue;
@@ -480,6 +515,7 @@ namespace Fortodesk
                 if (t.OnlineStatus == "离线") return;
 
                 t.OnlineStatus = "离线";
+                t.OnlineConfirmed = false;
                 try { t.Client?.Close(); } catch { }
                 t.Client = null;
 
@@ -649,8 +685,17 @@ namespace Fortodesk
                 HostInfo existing = _hostList.Find(h => h.UniqueId == host.UniqueId);
                 if (existing != null)
                 {
-                    // ★ 这里不碰在线状态："在线"只由9003首包确认一处来标，
-                    // 9000名单同步只更新信息字段，杜绝一切假在线来源
+                    // ★ 已有机器重新出现在名单里（上一轮不在册）且当前
+                    // "离线"：同新机器一样武装乐观在线，直接标"在线"
+                    // 等9003首包确认；持续在册的机器不重复武装，
+                    // 9000名单同步其余时候只更新信息字段，不碰状态
+                    if (!existing.InServerList && existing.OnlineStatus == "离线")
+                    {
+                        existing.OnlineStatus = "在线";
+                        existing.OnlineConfirmed = false;
+                        existing.DiscoveredUtc = DateTime.UtcNow;
+                        objectListView.RefreshObject(existing);
+                    }
                     existing.WanIp = host.WanIp;
                     existing.LanIp = host.LanIp;
                     existing.CpuInfo = host.CpuInfo;
@@ -672,9 +717,13 @@ namespace Fortodesk
                 }
                 else
                 {
-                    // ★ 新机器先标"离线"：9000名单只证明被控端活着，
-                    // 9003首包确认后才标"在线"——状态只有在线/离线两态
-                    host.OnlineStatus = "离线";
+                    // ★ 新机器直接标"在线"（乐观在线）：它刚在服务器
+                    // 名单里出现，本身就是9000注册活着的证据，不先闪
+                    // 一下"离线"；9003首包确认后转为确认在线，窗口内
+                    // 没确认上由看门狗回落"离线"——仍只有在线/离线两态
+                    host.OnlineStatus = "在线";
+                    host.OnlineConfirmed = false;
+                    host.DiscoveredUtc = DateTime.UtcNow;
                     host.Id = ++_hostIdCounter;
                     _hostList.Add(host);
                     objectListView.SetObjects(_hostList);
@@ -731,9 +780,11 @@ namespace Fortodesk
                 foreach (var h in _hostList)
                 {
                     bool nowOnline = onlineIds.Contains(h.UniqueId);
+                    h.InServerList = nowOnline;
                     if (!nowOnline && h.OnlineStatus != "离线")
                     {
                         h.OnlineStatus = "离线";
+                        h.OnlineConfirmed = false;
                         try { h.Client?.Close(); } catch { }
                         h.Client = null;
                         changed = true;
@@ -780,6 +831,8 @@ namespace Fortodesk
                         h.OnlineStatus != "离线")
                     {
                         h.OnlineStatus = "离线";
+                        h.OnlineConfirmed = false;
+                        h.InServerList = false;
                         try { h.Client?.Close(); } catch { }
                         h.Client = null;
                         changed = true;
@@ -861,6 +914,7 @@ namespace Fortodesk
                     Action markOnline = () =>
                     {
                         host.OnlineStatus = "在线";
+                        host.OnlineConfirmed = true;
                         objectListView.RefreshObject(host);
                     };
                     if (objectListView.InvokeRequired)
@@ -892,6 +946,7 @@ namespace Fortodesk
                 {
                     target.Client = null;
                     target.OnlineStatus = "离线";
+                    target.OnlineConfirmed = false;
                     target.IsConnecting = false;
                     objectListView.RefreshObject(target);
                     AppendLog($"[{target.HostName}] 连接断开");
@@ -1520,6 +1575,7 @@ namespace Fortodesk
                     // 断线重连：更新连接和动态信息，保留原有ID
                     existing.Client = host.Client;
                     existing.OnlineStatus = "在线";
+                    existing.OnlineConfirmed = true;
                     existing.WanIp = host.WanIp;
                     existing.LanIp = host.LanIp;
                     existing.CpuInfo = host.CpuInfo;
@@ -1532,7 +1588,9 @@ namespace Fortodesk
                 }
                 else
                 {
-                    // 新设备：分配新ID并加入列表
+                    // 新设备：分配新ID并加入列表（9003注册包本身就是
+                    // 真实数据流，直接算确认在线）
+                    host.OnlineConfirmed = true;
                     host.Id = ++_hostIdCounter;
                     _hostList.Add(host);
                     objectListView.SetObjects(_hostList);
