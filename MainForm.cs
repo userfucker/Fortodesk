@@ -168,6 +168,7 @@ namespace Fortodesk
         private const uint CMD_HEARTBEAT_9003_ACK = 0x3C; // 9003心跳回声（B16）：收到心跳即回，被控端据此判会话半开
         private const int HB9003_TIMEOUT_SEC = 3;     // 9003超过3秒无任何包（丢3个心跳）→ 连接已死，看门狗掐线重配
         private const int OPTIMISTIC_ONLINE_SEC = 3;  // 新发现机器乐观"在线"的确认窗口：窗口内无9003首包确认则回落"离线"
+        private const int LEGACY_HB_TIMEOUT_SEC = 15; // 老版本兼容阈值：老被控端心跳10秒一包，3秒阈值必误杀，放宽到15秒
         private const uint CMD_PAIR_OK = 0xF5;  // 服务端配对成功确认
         private const uint CMD_PAIR_FAIL = 0xF6;  // 服务端配对失败
         private const uint CMD_GET_INSTALLED = 0x2E;
@@ -275,6 +276,9 @@ namespace Fortodesk
             // 新发现机器先乐观标"在线"（它刚在服务器名单出现，本身就是
             // 9000注册活着的证据），未确认的"在线"只是乐观值
             public bool OnlineConfirmed { get; set; } = false;
+            // ★ 老版本兼容标记：老被控端9003心跳10秒一包，控制台默认的
+            // 3秒看门狗/首包窗会把它误杀；打了标记的主机阈值放宽到15秒
+            public bool LegacyMode { get; set; } = false;
 
             // ★ 本次发现时间（UTC）：乐观在线的计时起点
             public DateTime DiscoveredUtc { get; set; } = DateTime.MinValue;
@@ -300,6 +304,12 @@ namespace Fortodesk
         {
             InitializeComponent();
             mainform = this;
+            LoadLegacyHosts();
+            // ★ 老版本兼容菜单项（代码添加，不动设计器文件）
+            _legacyModeMenuItem = new System.Windows.Forms.ToolStripMenuItem("老版本兼容（10秒心跳）");
+            _legacyModeMenuItem.Click += LegacyModeMenuItem_Click;
+            contextMenuStrip.Items.Add(new System.Windows.Forms.ToolStripSeparator());
+            contextMenuStrip.Items.Add(_legacyModeMenuItem);
 
             treeListView1.RowFormatter = item =>
             {
@@ -368,6 +378,63 @@ namespace Fortodesk
             { return new System.Collections.Generic.List<HostInfo>(_hostList); }
         }
 
+        // =========================
+        // 老版本兼容（10秒心跳的老被控端）
+        // =========================
+        // 老被控端9003心跳10秒一包，新控制台的3秒看门狗和3秒首包窗
+        // 会把它的连接反复掐断重配对（上线即断、双击连不上）。给主机
+        // 打上兼容标记后，阈值放宽到 LEGACY_HB_TIMEOUT_SEC 秒。标记按
+        // MAC 持久化在程序目录 legacy_hosts.txt（一行一个），重启不丢
+        private readonly System.Collections.Generic.HashSet<string> _legacyHostIds
+            = new System.Collections.Generic.HashSet<string>();
+        private System.Windows.Forms.ToolStripMenuItem _legacyModeMenuItem;
+
+        private string LegacyHostsFilePath
+        {
+            get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "legacy_hosts.txt"); }
+        }
+
+        private void LoadLegacyHosts()
+        {
+            try
+            {
+                if (!File.Exists(LegacyHostsFilePath)) return;
+                foreach (string line in File.ReadAllLines(LegacyHostsFilePath))
+                {
+                    string id = line.Trim();
+                    if (id.Length > 0) _legacyHostIds.Add(id);
+                }
+            }
+            catch { }
+        }
+
+        private void SaveLegacyHosts()
+        {
+            try { File.WriteAllLines(LegacyHostsFilePath, _legacyHostIds.ToArray()); }
+            catch { }
+        }
+
+        private bool IsLegacyHost(string uniqueId)
+        {
+            return !string.IsNullOrEmpty(uniqueId) && _legacyHostIds.Contains(uniqueId);
+        }
+
+        private void LegacyModeMenuItem_Click(object sender, EventArgs e)
+        {
+            var sel = objectListView.SelectedObjects;
+            if (sel == null || sel.Count == 0) return;
+            var host = sel[0] as HostInfo;
+            if (host == null) return;
+            host.LegacyMode = !host.LegacyMode;
+            if (host.LegacyMode) _legacyHostIds.Add(host.UniqueId);
+            else _legacyHostIds.Remove(host.UniqueId);
+            SaveLegacyHosts();
+            objectListView.RefreshObject(host);
+            AppendLog($"[{host.HostName}] " + (host.LegacyMode
+                ? "已开启老版本兼容（心跳阈值放宽到15秒）"
+                : "已关闭老版本兼容（恢复3秒阈值）"));
+        }
+
         // ★ 9003存活看门狗：每1秒检查一遍"在线"机器，超过HB9003_TIMEOUT_SEC
         // 没收到任何包（心跳每1秒一包，丢3个即判死）就关掉那条连接——
         // RecvLoop随即退出并走重连流程。治被控端断网时中转把连接半死地
@@ -389,7 +456,7 @@ namespace Fortodesk
                     if (!h.OnlineConfirmed)
                     {
                         if (h.DiscoveredUtc != DateTime.MinValue &&
-                            (now - h.DiscoveredUtc).TotalSeconds > OPTIMISTIC_ONLINE_SEC)
+                            (now - h.DiscoveredUtc).TotalSeconds > (h.LegacyMode ? LEGACY_HB_TIMEOUT_SEC : OPTIMISTIC_ONLINE_SEC))
                         {
                             HostInfo target = h;
                             Action flip = () =>
@@ -407,7 +474,7 @@ namespace Fortodesk
                     }
                     TcpClient c = h.Client;
                     if (c == null) continue;
-                    if ((now - h.LastRecvUtc).TotalSeconds <= HB9003_TIMEOUT_SEC) continue;
+                    if ((now - h.LastRecvUtc).TotalSeconds <= (h.LegacyMode ? LEGACY_HB_TIMEOUT_SEC : HB9003_TIMEOUT_SEC)) continue;
                     // 静默掐线，不打日志：后续的"连接断开"一行就够了
                     try { c.Close(); } catch { }
                 }
@@ -717,6 +784,7 @@ namespace Fortodesk
             host.LanIp = lanIp;
             host.MacAddress = mac;
             host.UniqueId = mac;
+            host.LegacyMode = IsLegacyHost(host.UniqueId);
             host.NetworkCardModel = string.IsNullOrEmpty(nicType) ? nicName : $"{nicType}:{nicName}";
 
             // ★ MAC解析失败，跳过，避免产生UniqueId为空的脏数据
@@ -1713,6 +1781,7 @@ namespace Fortodesk
             host.LanIp = lanIp;
             host.MacAddress = mac;
             host.UniqueId = mac; // ★ MAC地址作为唯一标识
+            host.LegacyMode = IsLegacyHost(host.UniqueId);
             host.NetworkCardModel = string.IsNullOrEmpty(nicType) ? nicName : $"{nicType}:{nicName}";
 
             // ★ 用MAC查找是否已有同一台机器的记录（断线重连场景）
@@ -3193,6 +3262,12 @@ namespace Fortodesk
             {
                 e.Cancel = true;
             }
+            if (_legacyModeMenuItem != null)
+            {
+                var selHost = objectListView.SelectedObjects.Count > 0
+                    ? objectListView.SelectedObjects[0] as HostInfo : null;
+                _legacyModeMenuItem.Checked = selHost != null && selHost.LegacyMode;
+            }
         }
 
         private void 下载todeskToolStripMenuItem_Click(object sender, EventArgs e)
@@ -3881,7 +3956,8 @@ namespace Fortodesk
                     // ★ 配对成功先不算上线：接收超时设3秒，进RecvLoop等首包
                     // 确认（心跳1秒一包，真连接必到）；无包的夭折配对由
                     // RecvLoop静默清理。在线状态和上线日志都挪到首包确认处
-                    client.ReceiveTimeout = 3000;
+                    // 老版本兼容的主机首包窗放宽到15秒（老心跳10秒一包）
+                    client.ReceiveTimeout = host.LegacyMode ? LEGACY_HB_TIMEOUT_SEC * 1000 : 3000;
                     RecvLoop(client, host, onConnected);
                 }
                 catch (Exception)
