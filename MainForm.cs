@@ -652,6 +652,19 @@ namespace Fortodesk
         // （12th Gen）、核心数整词（16-Core）、"Core i7" 里冗余的 Core、GenuineIntel、
         // "with ..." 之后的核显营销后缀；频率保留但去尾零（2.30GHz -> 2.3GHz）。
         // 清洗后为空时回退 Trim 后的原始串，绝不显示空白。
+        // WAN文本清洗：归属地里的"中国"是冗余前缀，整词去掉（如
+        // "中国 广东 深圳 电信" -> "广东 深圳 电信"）；"中国电信"这类
+        // 名称是独立的词，不动。顺带收拢多余空白
+        private static string CleanWanText(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return (raw ?? string.Empty).Trim();
+            string[] tok = raw.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            var keep = new System.Collections.Generic.List<string>();
+            foreach (string t in tok)
+                if (t != "中国") keep.Add(t);
+            return string.Join(" ", keep);
+        }
+
         private static string CleanCpuName(string raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return (raw ?? string.Empty).Trim();
@@ -731,7 +744,7 @@ namespace Fortodesk
                     if (fromIdx >= 0)
                     {
                         // 提取IP：格式"当前 IP：1.84.202.113  来自于：..."
-                        string location = wan.Substring(fromIdx + 4).Trim();
+                        string location = CleanWanText(wan.Substring(fromIdx + 4));
                         string ip = "";
                         int ipIdx = wan.IndexOf("IP：");
                         if (ipIdx >= 0)
@@ -747,7 +760,7 @@ namespace Fortodesk
                     }
                     else
                     {
-                        host.WanIp = wan;
+                        host.WanIp = CleanWanText(wan);
                     }
                 }
                 else if (field.StartsWith("BOARD:")) host.Products = field.Substring(6).Trim();
@@ -1739,7 +1752,7 @@ namespace Fortodesk
                 else if (field.StartsWith("HOST:"))
                     host.HostName = field.Substring(5).Trim();
                 else if (field.StartsWith("WAN:"))
-                    host.WanIp = field.Substring(4).Trim();
+                    host.WanIp = CleanWanText(field.Substring(4));
                 else if (field.StartsWith("BOARD:"))
                     host.Products = field.Substring(6).Trim();
                 else if (field.StartsWith("SSD[") || field.StartsWith("HDD[") ||
